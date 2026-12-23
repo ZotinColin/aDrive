@@ -69,6 +69,11 @@ def main():
         adb("shell", "input", "swipe", "360", "1220", "360", "360", "350")
         screen("检查更新")
     capture("3-settings")
+    if "开源致谢" not in settings:
+        adb("shell", "input", "swipe", "360", "1220", "360", "360", "350")
+    tap(screen("开源致谢")["开源致谢"])
+    screen("Miuix", "Shizuku API")
+    capture("4-credits")
 
 
 if __name__ == "__main__":

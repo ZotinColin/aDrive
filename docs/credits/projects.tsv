@@ -1,0 +1,17 @@
+类别	项目	用途	许可证	项目主页
+Android	Miuix	界面组件与主题	Apache-2.0	https://github.com/miuix-kotlin-multiplatform/miuix
+Android	Jetpack Compose	界面布局与交互	Apache-2.0	https://developer.android.com/compose
+Android	AndroidX Activity	页面与权限请求	Apache-2.0	https://developer.android.com/jetpack/androidx/releases/activity
+Android	AndroidX Lifecycle	生命周期与状态管理	Apache-2.0	https://developer.android.com/jetpack/androidx/releases/lifecycle
+Android	Shizuku API	授权与用户服务	MIT	https://github.com/RikkaApps/Shizuku-API
+Android	ZXing Android Embedded	相机扫码界面	Apache-2.0	https://github.com/journeyapps/zxing-android-embedded
+Android	ZXing	二维码解码	Apache-2.0	https://github.com/zxing/zxing
+Android	Kotlin	手机端开发语言与标准库	Apache-2.0	https://github.com/JetBrains/kotlin
+Android	kotlinx.coroutines	异步任务与会话管理	Apache-2.0	https://github.com/Kotlin/kotlinx.coroutines
+MCP	MCP TypeScript SDK	MCP 协议与工具注册	MIT	https://github.com/modelcontextprotocol/typescript-sdk
+MCP	QR Code Generator	终端配对二维码	MIT	https://github.com/kazuhikoarase/qrcode-generator
+MCP	selfsigned	生成本地 TLS 证书	MIT	https://github.com/jfromaniello/selfsigned
+MCP	Zod	请求参数与消息校验	MIT	https://github.com/colinhacks/zod
+构建与测试	Gradle	Android 构建	Apache-2.0	https://github.com/gradle/gradle
+构建与测试	TypeScript	MCP 端编译与类型检查	Apache-2.0	https://github.com/microsoft/TypeScript
+构建与测试	jsQR	扫码配对测试	Apache-2.0	https://github.com/cozmo/jsQR

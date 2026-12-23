@@ -82,7 +82,8 @@ class MainActivity : ComponentActivity() {
         val focus = LocalFocusManager.current
         var page by rememberSaveable { mutableStateOf<Page?>(null) }
         var records by remember { mutableStateOf(emptyList<SavedPair>()) }
-        var edit by remember { mutableStateOf<SavedPair?>(null) }
+        var edit by remember { mutableStateOf<ConnectionDraft?>(null) }
+        var credits by rememberSaveable { mutableStateOf(false) }
         var busy by remember { mutableStateOf(true) }
         var mode by remember { mutableIntStateOf(prefs.getInt("mode", 0).coerceIn(modes.indices)) }
         var overlay by remember { mutableStateOf(prefs.getBoolean("overlay", true)) }
@@ -93,6 +94,7 @@ class MainActivity : ComponentActivity() {
 
         fun open(next: Page) {
             focus.clearFocus()
+            credits = false
             page = next
         }
 
@@ -184,9 +186,9 @@ class MainActivity : ComponentActivity() {
                 startForegroundService(intent)
             }
             when {
-                !pair.configured -> { edit = pair; open(Page.AGENT) }
-                ready -> start()
+                !pair.configured -> { edit = ConnectionDraft(pair); open(Page.AGENT) }
                 mode == 2 -> checkRoot { start() }
+                ready -> start()
                 else -> {
                     open(Page.SETTINGS)
                     message("请先授权${names[mode]}，再返回连接")
@@ -214,12 +216,13 @@ class MainActivity : ComponentActivity() {
                         else -> open(Page.AGENT)
                     }
                 }
+            } else if (credits && current == Page.SETTINGS) {
+                Credits(body) { credits = false }
             } else key(current, current == Page.AGENT && edit != null) {
                 Column(body.verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 20.dp)) {
                     if (current == Page.AGENT) {
-                        AgentPanel(records, edit, session, busy || checking, onEdit = { edit = it },
+                        AgentPanel(records, edit, session, busy || checking, onEdit = { edit = it?.let(::ConnectionDraft) },
                             onSave = { pair, keep, launch ->
-                                edit = pair
                                 if (!keep) connect(pair, false)
                                 else update({ store.save(pair) }) {
                                     if (launch) connect(pair, true) else edit = null
@@ -240,7 +243,7 @@ class MainActivity : ComponentActivity() {
                                 overlay = it
                                 prefs.edit().putBoolean("overlay", it).apply()
                             }, onSettings = ::settings)
-                        AboutSection()
+                        AboutSection { credits = true }
                     }
                 }
             }

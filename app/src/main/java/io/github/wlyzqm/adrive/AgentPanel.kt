@@ -34,9 +34,18 @@ internal val SavedPair.endpoint: String
 internal val SavedPair.configured: Boolean
     get() = port in 1..65535 && (passive || host.isNotBlank() && '/' !in host && host.none(Char::isWhitespace))
 
+// Keep edits across tabs without putting a credential into saved instance state.
+internal class ConnectionDraft(val pair: SavedPair) {
+    val name = mutableStateOf(pair.name)
+    val passive = mutableStateOf(pair.passive)
+    val host = mutableStateOf(pair.host)
+    val port = mutableStateOf(pair.port.toString())
+    val keep = mutableStateOf(true)
+}
+
 @Composable
 internal fun AgentPanel(
-    pairs: List<SavedPair>, edit: SavedPair?, session: SessionState, busy: Boolean,
+    pairs: List<SavedPair>, draft: ConnectionDraft?, session: SessionState, busy: Boolean,
     onEdit: (SavedPair?) -> Unit, onSave: (SavedPair, Boolean, Boolean) -> Unit,
     onConnect: (SavedPair) -> Unit, onRevoke: (String) -> Unit, onForget: (String) -> Unit,
     onCommand: (String) -> Unit
@@ -58,7 +67,7 @@ internal fun AgentPanel(
         result.contents?.let(::importCode)
     }
 
-    if (edit == null) {
+    if (draft == null) {
         PageTitle("Agent")
         if (!idle) {
             Section(session.phase.label)
@@ -107,12 +116,13 @@ internal fun AgentPanel(
         return
     }
 
+    val edit = draft.pair
     val record = pairs.find { it.code == edit.code }
-    var name by remember(edit.code) { mutableStateOf(edit.name) }
-    var passive by remember(edit.code) { mutableStateOf(edit.passive) }
-    var host by remember(edit.code) { mutableStateOf(edit.host) }
-    var port by remember(edit.code) { mutableStateOf(edit.port.toString()) }
-    var keep by remember(edit.code) { mutableStateOf(true) }
+    var name by draft.name
+    var passive by draft.passive
+    var host by draft.host
+    var port by draft.port
+    var keep by draft.keep
     var confirmDelete by remember(edit.code) { mutableStateOf(false) }
 
     fun submit(connect: Boolean) {

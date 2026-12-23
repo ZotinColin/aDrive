@@ -17,7 +17,7 @@ const preview = {
   ),
 };
 
-const operations = {
+const operations: Record<string, { description: string; inputSchema: z.ZodType<Record<string, unknown>> }> = {
   screenshot: {
     description: "截图并返回 JPEG、屏幕原始尺寸及 frame。新截图、操控、旋转或超过 60 秒会使旧 frame 失效。",
     inputSchema: z.strictObject({

@@ -4,7 +4,10 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
-import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -12,13 +15,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONException
 import org.json.JSONObject
 import top.yukonga.miuix.kmp.basic.Card
+import top.yukonga.miuix.kmp.basic.TextButton
+import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.extra.SuperArrow
 import java.net.URL
 import javax.net.ssl.HttpsURLConnection
@@ -76,7 +83,7 @@ private fun queryRelease(): ReleaseCheck {
 }
 
 @Composable
-internal fun AboutSection() {
+internal fun AboutSection(onCredits: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var checking by remember { mutableStateOf(false) }
@@ -110,6 +117,57 @@ internal fun AboutSection() {
         SuperArrow(title = if (result is ReleaseCheck.Available) "查看新版本" else "版本发布页",
             rightText = "GitHub Releases", onClick = { open("/releases/latest") })
         SuperArrow(title = "项目主页", rightText = "GitHub", onClick = { open("") })
+        SuperArrow(title = "开源致谢", onClick = onCredits)
         SuperArrow(title = "开源许可", rightText = "MITNC-1.0", onClick = { open("/blob/main/LICENSE") })
+    }
+}
+
+@Composable
+internal fun Credits(modifier: Modifier, onBack: () -> Unit) {
+    val context = LocalContext.current
+    val projects = remember {
+        context.assets.open("projects.tsv").bufferedReader().useLines { lines ->
+            lines.drop(1).map { it.split('\t') }.groupBy { it.first() }
+        }
+    }
+    var license by remember { mutableStateOf<String?>(null) }
+    val back: () -> Unit = { if (license != null) license = null else onBack() }
+    BackHandler(onBack = back)
+    Column(modifier.padding(horizontal = 18.dp, vertical = 20.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            PageTitle(license ?: "开源致谢")
+            Spacer(Modifier.weight(1f))
+            TextButton("返回", back)
+        }
+        val file = license
+        if (file != null) {
+            val notice = remember(file) { context.assets.open("$file.txt").bufferedReader().use { it.readText() } }
+            Card(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), insideMargin = PaddingValues(16.dp)) {
+                Text(notice)
+            }
+        } else {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                projects.forEach { (section, entries) ->
+                    Section(section)
+                    Card(Modifier.fillMaxWidth()) {
+                        entries.forEach { (_, name, purpose, type, url) ->
+                            SuperArrow(title = name, summary = "$purpose  ·  $type", onClick = {
+                                try {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                } catch (_: ActivityNotFoundException) {
+                                    Toast.makeText(context, "未找到可用的浏览器", Toast.LENGTH_SHORT).show()
+                                }
+                            })
+                        }
+                    }
+                }
+                Section("许可声明")
+                Card(Modifier.fillMaxWidth()) {
+                    listOf("MIT", "Apache-2.0").forEach { type ->
+                        SuperArrow(title = type, onClick = { license = type })
+                    }
+                }
+            }
+        }
     }
 }

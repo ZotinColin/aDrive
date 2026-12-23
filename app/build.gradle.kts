@@ -15,6 +15,7 @@ android {
         versionCode = 5
         versionName = "0.1.4"
     }
+    sourceSets.getByName("main").assets.srcDir("../docs/credits")
     buildFeatures {
         aidl = true
         compose = true
