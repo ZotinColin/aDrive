@@ -139,7 +139,7 @@ class SessionService : Service() {
                 }
                 val control = ControlEngine(applicationContext, paired.backend)
                 engine = control
-                // Let the secure pairing activity leave the foreground before the first capture.
+                // Let the pairing activity leave the foreground before the first capture.
                 delay(350)
                 if (link !== connection) return@launch
                 withContext(Dispatchers.IO) { connection.approve(control.capabilities, control::execute) }
