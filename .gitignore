@@ -9,6 +9,8 @@ local.properties
 *.apk
 *.aab
 *.pem
+*.pk8
+.signing/
 node_modules/
 dist/
 .adrive/

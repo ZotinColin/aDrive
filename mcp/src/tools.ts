@@ -66,18 +66,19 @@ function text(message: string): CallToolResult {
 }
 
 export function createMcpServer(bridge: Bridge) {
-  const server = new McpServer({ name: "adrive", version: "0.1.2" });
+  const server = new McpServer({ name: "adrive", version: "0.1.3" });
   server.registerTool("adrive_status", {
     description: "查看连接方向、地址、手机、授权状态和支持的操作。仅 ready 时允许读屏和操控。paused 表示用户已暂停，只有用户能在手机上恢复。",
     annotations: { readOnlyHint: true },
   }, () => text(JSON.stringify(bridge.status())));
 
   server.registerTool("adrive_pairing", {
-    description: "获取本地配对步骤。配对码仅由用户在本机终端查看。",
+    description: "获取扫码或粘贴配对步骤。此工具不会显示或复制配对码。",
     annotations: { readOnlyHint: true },
   }, () => text(
-    "请用户在 MCP 主机的 mcp 目录执行 node dist/index.js --pairing。若配置了 --state-dir，需使用同一个目录。" +
-    "将配对码填入手机，勿发到对话中。手机主动连接对应 MCP --listen，手机等待连接对应 MCP --connect。" +
+    "请用户在 MCP 主机的 mcp 目录自行执行 node dist/index.js --qr，用手机扫码。" +
+    "也可使用 node dist/index.js --copy 复制配对码，在手机上粘贴。若配置了 --state-dir，需使用同一个目录。" +
+    "请勿将二维码或配对码发到对话中。手机主动连接对应 MCP --listen，手机等待连接对应 MCP --connect。" +
     "连接后在手机上确认启动受控模式。"
   ));
 

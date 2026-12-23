@@ -38,22 +38,27 @@ jobs:
         run: |
           npm ci
           npm test
-      - name: Run Android unit tests, Kotlin to Node integration tests and build APK
+      - name: Test Android and both connection directions, then build the release APK
         run: |
-          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
+          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
           grep '<testsuite ' app/build/test-results/testDebugUnitTest/*.xml
           test -z "$(grep -l '<skipped' app/build/test-results/testDebugUnitTest/*.xml)"
-      - name: Verify APK and collect tested binaries
+      - name: Collect unsigned APK and standalone MCP package
         run: |
-          mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/aDrive-debug.apk
-          cp -R mcp/dist dist/mcp
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify dist/aDrive-debug.apk
+          version=$(node -p "require('./mcp/package.json').version")
+          pack="$RUNNER_TEMP/pack/aDrive"
+          mkdir -p dist "$pack/mcp"
+          cp app/build/outputs/apk/release/app-release-unsigned.apk dist/aDrive-unsigned.apk
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c 4 dist/aDrive-unsigned.apk
+          cp -R README.md LICENSE docs "$pack/"
+          cp -R mcp/{dist,package.json,package-lock.json} "$pack/mcp/"
+          (cd "$pack/mcp" && npm ci --omit=dev --ignore-scripts && node dist/index.js --help)
+          (cd "$RUNNER_TEMP/pack" && zip -qr "$GITHUB_WORKSPACE/dist/aDrive-mcp-$version.zip" aDrive)
           cd dist
-          sha256sum aDrive-debug.apk mcp/*.js | tee SHA256SUMS
+          sha256sum *.apk *.zip | tee SHA256SUMS
       - uses: actions/upload-artifact@v6
         with:
-          name: aDrive-debug
+          name: aDrive-distribution
           path: dist/
           if-no-files-found: error
           compression-level: 0

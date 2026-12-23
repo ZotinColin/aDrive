@@ -1,0 +1,50 @@
+name: Publish aDrive
+on:
+  push:
+    branches: ['release-upload/v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.event.deleted == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'build-tools;35.0.0'
+      - name: Verify source commit, version, signature and distribution checksums
+        run: |
+          version=${GITHUB_REF_NAME#release-upload/v}
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          source=$(git rev-parse HEAD^)
+          test "$source" = "$(git ls-remote origin refs/heads/main | cut -f1)"
+          git diff --exit-code HEAD^ HEAD -- . ':!distribution'
+          test -f "docs/releases/$version.md"
+          test "$version" = "$(node -p "require('./mcp/package.json').version")"
+          cd distribution
+          apk="aDrive-$version.apk"
+          zip="aDrive-mcp-$version.zip"
+          sha256sum "$apk" "$zip" | diff - SHA256SUMS
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/signers"
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 4fe469e9882cbfafa79ef79df532993af1f0e1385152d69340d79c941741e2bb' "$RUNNER_TEMP/signers"
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
+          grep -F "package: name='io.github.wlyzqm.adrive'" "$RUNNER_TEMP/badging" | grep -F "versionName='$version'"
+          if grep -q 'application-debuggable' "$RUNNER_TEMP/badging"; then exit 1; fi
+          unzip -tq "$zip"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "SOURCE=$source" >> "$GITHUB_ENV"
+      - name: Publish signed APK and MCP on the source commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v$VERSION" --target "$SOURCE" --title "aDrive $VERSION" --latest \
+            --notes-file "docs/releases/$VERSION.md" \
+            "distribution/aDrive-$VERSION.apk" "distribution/aDrive-mcp-$VERSION.zip" distribution/SHA256SUMS

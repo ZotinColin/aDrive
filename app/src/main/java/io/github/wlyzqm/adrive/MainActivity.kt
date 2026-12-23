@@ -27,6 +27,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.vectorResource
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.*
 import androidx.compose.ui.unit.dp
@@ -47,9 +50,18 @@ import java.net.NetworkInterface
 
 private val modes = listOf("accessibility", "shizuku", "root")
 private val names = listOf("无障碍", "Shizuku", "Root")
+internal const val SHOW_CONNECTION = "io.github.wlyzqm.adrive.SHOW_CONNECTION"
+internal fun backendName(backend: String) = names[modes.indexOf(backend)]
 private val descriptions = listOf("可读控件和输入中文", "需运行 Shizuku", "通过设备上的 su 管理器授权")
 
 class MainActivity : ComponentActivity() {
+    private var showConnection by mutableStateOf(false)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == SHOW_CONNECTION) showConnection = true
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -75,29 +87,81 @@ class MainActivity : ComponentActivity() {
     @Composable
     private fun Drive() {
         val session by SessionService.state.collectAsStateWithLifecycle()
+        val idle = session.phase == Phase.IDLE
         val prefs = remember { getSharedPreferences("connection", MODE_PRIVATE) }
-        var mode by rememberSaveable { mutableIntStateOf(prefs.getInt("mode", 0)) }
-        var passive by rememberSaveable { mutableStateOf(prefs.getBoolean("passive", false)) }
-        var host by rememberSaveable { mutableStateOf(prefs.getString("host", "").orEmpty()) }
-        var port by rememberSaveable { mutableStateOf(prefs.getString("port", "7878").orEmpty()) }
-        var overlay by rememberSaveable { mutableStateOf(prefs.getBoolean("overlay", true)) }
-        var code by remember { mutableStateOf("") }
         val store = remember { PairStore(applicationContext) }
-        var saved by remember { mutableStateOf<SavedPair?>(null) }
-        var rememberCode by rememberSaveable { mutableStateOf(prefs.getBoolean("remember", true)) }
-        var storageBusy by remember { mutableStateOf(false) }
+        val scope = rememberCoroutineScope()
+        var tab by rememberSaveable { mutableIntStateOf(if (idle) 0 else 1) }
         var extras by rememberSaveable { mutableStateOf(false) }
+        var mode by rememberSaveable { mutableIntStateOf(prefs.getInt("mode", 0)) }
+        var overlay by rememberSaveable { mutableStateOf(prefs.getBoolean("overlay", true)) }
         var root by remember { mutableStateOf(false) }
         var checking by remember { mutableStateOf(false) }
         var revision by remember { mutableIntStateOf(0) }
-        val scope = rememberCoroutineScope()
-        LaunchedEffect(session.phase) {
-            if (session.phase == Phase.IDLE && rememberCode) {
-                saved = withContext(Dispatchers.IO) { store.load() }
-                if (code.isEmpty()) code = saved?.code.orEmpty()
-            }
-            if (session.phase == Phase.STARTING && session.trusted) moveTaskToBack(true)
+        var busy by remember { mutableStateOf(true) }
+        var records by remember { mutableStateOf(emptyList<SavedPair>()) }
+        var selected by remember { mutableStateOf<SavedPair?>(null) }
+        var passive by rememberSaveable { mutableStateOf(false) }
+        var host by rememberSaveable { mutableStateOf("") }
+        var port by rememberSaveable { mutableStateOf("7878") }
+        val remembered = records.any { it.code == selected?.code }
+        val focus = LocalFocusManager.current
+        fun open(index: Int) {
+            focus.clearFocus()
+            tab = index
+            extras = false
         }
+        fun choose(pair: SavedPair?) {
+            selected = pair
+            host = pair?.host.orEmpty()
+            port = (pair?.port ?: 7878).toString()
+            passive = pair?.passive ?: false
+        }
+
+        LaunchedEffect(showConnection) {
+            if (showConnection) {
+                open(1)
+                showConnection = false
+            }
+        }
+
+        LaunchedEffect(session.phase) {
+            if (session.phase == Phase.PAIRED) open(1)
+            if (session.phase == Phase.STARTING && session.trusted) moveTaskToBack(true)
+            if (!busy && !idle && session.phase != Phase.ACTIVE) return@LaunchedEffect
+            val list = withContext(Dispatchers.IO) { store.all() }
+            records = list
+            if (selected == null) {
+                list.firstOrNull()?.let { choose(it) }
+            } else {
+                selected = list.find { it.code == selected?.code } ?: selected
+            }
+            busy = false
+        }
+
+        fun update(message: String, use: Boolean = false, action: () -> Unit) {
+            if (busy || !idle) return
+            busy = true
+            scope.launch {
+                try {
+                    val refreshed = withContext(Dispatchers.IO) { action(); store.all() }
+                    val old = selected
+                    records = refreshed
+                    val existing = refreshed.find { it.code == old?.code }
+                    when {
+                        use -> { choose(refreshed.first()); open(1) }
+                        existing != null -> selected = existing
+                        remembered -> choose(refreshed.firstOrNull())
+                    }
+                    if (message.isNotEmpty()) notifyUser(message)
+                } catch (_: Exception) {
+                    notifyUser("保存失败，请重试")
+                } finally {
+                    busy = false
+                }
+            }
+        }
+
         LifecycleResumeEffect(Unit) {
             revision++
             onPauseOrDispose {}
@@ -130,28 +194,6 @@ class MainActivity : ComponentActivity() {
             prefs.edit().putBoolean("overlay", enabled).apply()
         }
 
-        fun changeSavedPair(keep: Boolean) {
-            if (storageBusy) return
-            rememberCode = keep
-            prefs.edit().putBoolean("remember", keep).apply()
-            val previous = saved
-            storageBusy = true
-            scope.launch {
-                try {
-                    saved = withContext(Dispatchers.IO) {
-                        if (!keep) store.clear()
-                        else if (previous != null) store.save(previous.code, null)
-                        store.load()
-                    }
-                    if (!keep && code == previous?.code) code = ""
-                } catch (_: Exception) {
-                    notifyUser("更新配对信息失败")
-                } finally {
-                    storageBusy = false
-                }
-            }
-        }
-
         fun authorize() {
             when (mode) {
                 0 -> settings(Settings.ACTION_ACCESSIBILITY_SETTINGS)
@@ -166,114 +208,171 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        fun connect() {
+        fun endpoint(): SavedPair? {
+            val pair = selected ?: return null
             val number = port.toIntOrNull()
-            if (number == null || number !in 1..65535) return notifyUser("端口范围为 1–65535")
+            if (number == null || number !in 1..65535) {
+                notifyUser("端口范围为 1–65535")
+                return null
+            }
             val address = host.trim().removeSurrounding("[", "]")
             if (!passive && (address.isBlank() || '/' in address || address.any { it.isWhitespace() })) {
-                return notifyUser("请填写 MCP 的 IP 地址或主机名")
+                notifyUser("请填写 MCP 的 IP 地址或主机名")
+                return null
             }
-            if (!Pairing.valid(code)) return notifyUser("请粘贴完整的配对码")
-            prefs.edit().putInt("mode", mode).putBoolean("passive", passive)
-                .putString("host", address).putString("port", port).putBoolean("overlay", overlay).apply()
+            return pair.copy(host = address, passive = passive, port = number)
+        }
+
+        fun connect() {
+            val pair = endpoint() ?: return
+            prefs.edit().putInt("mode", mode).putBoolean("overlay", overlay).apply()
             val intent = Intent(this, SessionService::class.java).setAction(SessionService.CONNECT)
-                .putExtra("backend", modes[mode]).putExtra("code", code)
-                .putExtra("remember", rememberCode)
-                .putExtra("port", number).putExtra("overlay", overlay && canDraw)
-            if (!passive) intent.putExtra("host", address)
+                .putExtra("backend", modes[mode]).putExtra("code", pair.code)
+                .putExtra("name", pair.name).putExtra("remember", remembered)
+                .putExtra("host", pair.host).putExtra("passive", passive)
+                .putExtra("port", pair.port).putExtra("overlay", overlay && canDraw)
+            open(1)
             startForegroundService(intent)
         }
 
-        BackHandler(extras) { extras = false }
+        val auto = selected?.trustedBackend == modes[mode]
+        val configured = selected != null && (passive || host.isNotBlank())
+        val title = when {
+            extras -> "后台与提醒"
+            tab == 0 -> "aDrive"
+            tab == 1 -> "连接"
+            else -> "Agent"
+        }
+        val action = when {
+            !idle -> "管理连接"
+            !ready -> if (checking) "等待授权" else "授权${names[mode]}"
+            selected == null -> "选择 Agent"
+            !configured -> "设置连接"
+            auto -> if (passive) "监听并自动受控" else "连接并启动受控"
+            passive -> "开始监听"
+            else -> "连接"
+        }
+        fun primaryAction() {
+            when {
+                !idle -> open(1)
+                !ready -> authorize()
+                selected == null -> open(2)
+                !configured && tab == 0 -> open(1)
+                else -> connect()
+            }
+        }
+        BackHandler(extras || tab != 0) { open(0) }
         val colors = MiuixTheme.colorScheme
-        Box(Modifier.fillMaxSize().background(colors.background).safeDrawingPadding().imePadding(),
-            contentAlignment = Alignment.TopCenter) {
-            key(extras, session.phase) {
-                Column(Modifier.widthIn(max = 580.dp).fillMaxWidth().verticalScroll(rememberScrollState())
-                    .padding(horizontal = 18.dp, vertical = 20.dp)) {
+        Column(Modifier.fillMaxSize().background(colors.background).safeDrawingPadding().imePadding(),
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            key(tab, extras, session.phase) {
+                Column(Modifier.weight(1f).widthIn(max = 580.dp).fillMaxWidth()
+                    .verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 20.dp)) {
                     Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically) {
-                        Text(if (extras) "后台与提醒" else "aDrive", Modifier.weight(1f),
-                            fontSize = 32.sp, fontWeight = FontWeight.SemiBold)
-                        if (!extras) {
-                            val dot = when (session.phase) {
-                                Phase.IDLE -> colors.onBackgroundVariant
-                                Phase.ACTIVE -> Color(0xFFE44B46)
-                                else -> colors.primary
-                            }
-                            Box(Modifier.size(8.dp).background(dot, CircleShape))
-                            Spacer(Modifier.width(7.dp))
-                            Text(session.phase.label, fontSize = 14.sp, color = colors.onBackgroundVariant)
+                        Text(title, Modifier.weight(1f), fontSize = 32.sp, fontWeight = FontWeight.SemiBold)
+                        val dot = when (session.phase) {
+                            Phase.IDLE -> colors.onBackgroundVariant
+                            Phase.ACTIVE -> Color(0xFFE44B46)
+                            else -> colors.primary
                         }
+                        Box(Modifier.size(8.dp).background(dot, CircleShape))
+                        Spacer(Modifier.width(7.dp))
+                        Text(session.phase.label, fontSize = 14.sp, color = colors.onBackgroundVariant)
                     }
-                    if (session.phase != Phase.IDLE) {
-                        SessionPanel(session, overlay && canDraw, ::setOverlay)
-                    } else if (extras) {
-                        Permissions(revision, overlay && canDraw, ::setOverlay) { extras = false }
-                    } else {
-                        Section("操控方式")
-                        Card(Modifier.fillMaxWidth()) {
-                            Box(Modifier.padding(horizontal = 14.dp).padding(top = 14.dp)) {
-                                TabRowWithContour(names, mode, height = 46.dp, minWidth = 74.dp) { mode = it }
-                            }
-                            SuperArrow(title = when {
-                                ready -> "已授权"
-                                mode == 2 && checking -> "等待授权"
-                                else -> "授权${names[mode]}"
-                            }, summary = descriptions[mode], onClick = ::authorize)
-                        }
-                        Section("连接到 Agent")
-                        Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(14.dp)) {
-                            TabRowWithContour(listOf("手机主动连接", "手机等待连接"), if (passive) 1 else 0,
-                                minWidth = 110.dp, height = 46.dp) { passive = it == 1 }
-                            Spacer(Modifier.height(14.dp))
-                            if (passive) LocalAddresses()
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                if (!passive) {
-                                    TextField(host, { host = it.take(253) }, Modifier.weight(1f),
-                                        label = "MCP 地址", singleLine = true,
-                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+                    when {
+                        extras -> Permissions(revision, overlay && canDraw, ::setOverlay) { extras = false }
+                        tab == 2 -> AgentPanel(records, selected, idle, busy,
+                            onUse = { pair, keep ->
+                                val item = if (selected != null || records.any { it.code == pair.code }) pair
+                                    else pair.copy(host = host.trim(), port = port.toIntOrNull()?.takeIf { it in 1..65535 } ?: 7878, passive = passive)
+                                if (keep) update("", use = true) { store.save(item) }
+                                else { choose(item); open(1) }
+                            },
+                            onRevoke = { update("下次连接需确认") { store.revoke(it) } },
+                            onRename = { code, name -> update("名称已保存") { store.rename(code, name) } },
+                            onForget = { update("已移除 Agent") { store.forget(it) } })
+                        tab == 1 && !idle -> SessionPanel(session, overlay && canDraw, ::setOverlay)
+                        else -> {
+                            if (tab == 0) {
+                                Section("操控方式")
+                                Card(Modifier.fillMaxWidth()) {
+                                    Box(Modifier.padding(horizontal = 14.dp).padding(top = 14.dp)) {
+                                        TabRowWithContour(names, mode, height = 46.dp, minWidth = 74.dp,
+                                            onTabSelected = if (idle) ({ mode = it }) else null)
+                                    }
+                                    SuperArrow(title = when {
+                                        ready -> "已授权"
+                                        mode == 2 && checking -> "等待授权"
+                                        else -> "授权${names[mode]}"
+                                    }, summary = descriptions[mode], enabled = idle, onClick = ::authorize)
                                 }
-                                TextField(port, { port = it.filter(Char::isDigit).take(5) },
-                                    if (passive) Modifier.fillMaxWidth() else Modifier.width(96.dp),
-                                    label = "端口", singleLine = true,
-                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
                             }
-                            Spacer(Modifier.height(10.dp))
-                            TextField(code, { code = it.trim().take(64) }, Modifier.fillMaxWidth(),
-                                label = "配对码", singleLine = true,
-                                visualTransformation = PasswordVisualTransformation(),
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-                            if (code.isEmpty()) Hint("在 MCP 主机运行 node dist/index.js --pairing")
-                            else if (!Pairing.valid(code)) Hint("配对码需要 45 位，已输入 ${code.length} 位")
-                            SuperSwitch(checked = rememberCode, title = "记住配对码",
-                                onCheckedChange = ::changeSavedPair, enabled = !storageBusy,
-                                insideMargin = PaddingValues(horizontal = 3.dp, vertical = 12.dp))
-                            val trustedMode = saved?.trustedBackend
-                            if (trustedMode != null) {
-                                SuperArrow(title = "撤销信任", rightText = names.getOrNull(modes.indexOf(trustedMode)),
-                                    insideMargin = PaddingValues(horizontal = 3.dp, vertical = 8.dp),
-                                    onClick = { changeSavedPair(true) })
+                            Section("目标设备")
+                            Card(Modifier.fillMaxWidth()) {
+                                SuperArrow(title = selected?.label ?: "选择 Agent",
+                                    summary = selected?.let { "TLS  ${Pairing(it.code).fingerprint}" },
+                                    onClick = { open(2) })
+                                if (tab == 0) {
+                                    SuperArrow(title = if (passive) "手机等待连接" else "手机主动连接",
+                                        rightText = if (!idle) session.peer else if (passive) "端口 $port"
+                                            else if (host.isBlank()) "未设置" else "$host:$port",
+                                        onClick = { open(1) })
+                                } else {
+                                    SuperArrow(title = "操控方式", rightText = names[mode], onClick = { open(0) })
+                                }
                             }
-                        }
-                        if (session.message.isNotBlank()) Hint(session.message)
-                        Spacer(Modifier.height(20.dp))
-                        TextButton(when {
-                            !ready -> "授权${names[mode]}"
-                            saved?.trusts(code, modes[mode]) == true && rememberCode ->
-                                if (passive) "监听并自动受控" else "连接并启动受控"
-                            passive -> "开始监听"
-                            else -> "连接"
-                        }, onClick = { if (ready) connect() else authorize() },
-                            modifier = Modifier.fillMaxWidth(), enabled = !checking && !storageBusy,
-                            colors = ButtonDefaults.textButtonColorsPrimary())
-                        Spacer(Modifier.height(18.dp))
-                        Card(Modifier.fillMaxWidth()) {
-                            SuperArrow(title = "后台与提醒", rightText = "可选", onClick = { extras = true })
+                            if (tab == 1) {
+                                Section("连接方式")
+                                Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(14.dp)) {
+                                    TabRowWithContour(listOf("手机主动连接", "手机等待连接"),
+                                        if (passive) 1 else 0, minWidth = 110.dp, height = 46.dp) { passive = it == 1 }
+                                    Spacer(Modifier.height(14.dp))
+                                    if (passive) LocalAddresses()
+                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        if (!passive) {
+                                            TextField(host, { host = it.take(253) }, Modifier.weight(1f),
+                                                label = "MCP 地址", singleLine = true,
+                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+                                        }
+                                        TextField(port, { port = it.filter(Char::isDigit).take(5) },
+                                            if (passive) Modifier.fillMaxWidth() else Modifier.width(96.dp),
+                                            label = "端口", singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                                    }
+                                }
+                                if (remembered) {
+                                    Spacer(Modifier.height(12.dp))
+                                    TextButton("保存连接设置", {
+                                        endpoint()?.let { pair ->
+                                            update("已保存") { store.save(pair) }
+                                        }
+                                    }, Modifier.fillMaxWidth(), enabled = !busy)
+                                }
+                            }
+                            if (session.message.isNotBlank()) Hint(session.message)
+                            Spacer(Modifier.height(20.dp))
+                            TextButton(action, ::primaryAction,
+                                modifier = Modifier.fillMaxWidth(), enabled = !checking && !busy,
+                                colors = ButtonDefaults.textButtonColorsPrimary())
+                            if (tab == 0) {
+                                Spacer(Modifier.height(18.dp))
+                                Card(Modifier.fillMaxWidth()) {
+                                    SuperArrow(title = "后台与提醒", rightText = "可选", onClick = { extras = true })
+                                }
+                            }
                         }
                     }
                 }
             }
+            NavigationBar(
+                items = listOf(
+                    NavigationItem("首页", ImageVector.vectorResource(R.drawable.nav_home)),
+                    NavigationItem("连接", ImageVector.vectorResource(R.drawable.nav_connection)),
+                    NavigationItem("Agent", ImageVector.vectorResource(R.drawable.nav_agents))
+                ),
+                selected = tab, onClick = ::open, defaultWindowInsetsPadding = false
+            )
         }
     }
 
@@ -285,7 +384,8 @@ class MainActivity : ComponentActivity() {
         var trust by rememberSaveable(session.id) { mutableStateOf(false) }
         Section(if (approval) "确认本次连接" else "当前连接")
         Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(20.dp)) {
-            Text(session.peer, fontSize = 23.sp, fontWeight = FontWeight.Medium)
+            Text(session.agent.ifBlank { session.peer }, fontSize = 23.sp, fontWeight = FontWeight.Medium)
+            if (session.agent.isNotEmpty()) Hint(session.peer)
             Hint("${names[modes.indexOf(session.backend)]}   ·   TLS 指纹  ${session.fingerprint}")
             if (session.phase == Phase.LISTENING) LocalAddresses()
             if (paused) Hint("操控和读屏已暂停，连接仍保留。")
@@ -302,7 +402,7 @@ class MainActivity : ComponentActivity() {
                     summary = "随时暂停或断开，拖动可移位")
                 if (session.rememberCode) {
                     SuperSwitch(checked = trust, onCheckedChange = { trust = it }, title = "信任此 Agent",
-                        summary = "下次以相同方式连接时自动启动受控")
+                        summary = "下次通过 ${backendName(session.backend)} 连接时自动进入受控模式")
                 }
             }
         }
@@ -327,8 +427,7 @@ class MainActivity : ComponentActivity() {
         }
         TextButton(if (active) "停止受控并断开" else "断开连接", onClick = {
             startService(Intent(this, SessionService::class.java).setAction(SessionService.STOP))
-        }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.textButtonColors(
-            color = Color(0xFFE34641).copy(alpha = 0.12f), textColor = Color(0xFFE34641)))
+        }, modifier = Modifier.fillMaxWidth(), colors = stopColors())
     }
 
     @Composable
@@ -363,10 +462,10 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun Section(name: String) = SmallTitle(name, insideMargin = PaddingValues(8.dp, 13.dp))
+internal fun Section(name: String) = SmallTitle(name, insideMargin = PaddingValues(8.dp, 13.dp))
 
 @Composable
-private fun Hint(text: String) = Text(text, Modifier.padding(top = 9.dp),
+internal fun Hint(text: String) = Text(text, Modifier.padding(top = 9.dp),
     color = MiuixTheme.colorScheme.onBackgroundVariant, fontSize = 13.sp, lineHeight = 19.sp)
 
 @Composable
@@ -383,3 +482,8 @@ private fun LocalAddresses() {
     }
     Text(addresses, Modifier.padding(bottom = 14.dp), fontSize = 15.sp, lineHeight = 21.sp)
 }
+
+
+@Composable
+internal fun stopColors() = ButtonDefaults.textButtonColors(
+    color = Color(0xFFE34641).copy(alpha = 0.12f), textColor = Color(0xFFE34641))

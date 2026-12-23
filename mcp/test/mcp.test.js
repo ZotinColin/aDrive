@@ -69,7 +69,10 @@ test("手机主动连接，校验身份、手机确认、截图、暂停与恢�
   const { tools } = await client.listTools();
   assert.equal(tools.length, 10);
   assert.equal(tools.some(tool => /shell|pause|resume/.test(tool.name)), false);
-  assert.equal(JSON.stringify(await call("pairing")).includes(token), false);
+  const instructions = (await call("pairing")).content[0].text;
+  assert.equal(instructions.includes(token), false);
+  assert.match(instructions, /--qr/);
+  assert.match(instructions, /--copy/);
 
   const wrong = await phone();
   wrong.send({ ...wrong.hello, token: "a".repeat(22) });

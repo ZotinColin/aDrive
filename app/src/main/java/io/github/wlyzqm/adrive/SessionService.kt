@@ -28,6 +28,7 @@ internal data class SessionState(
     val peer: String = "",
     val fingerprint: String = "",
     val backend: String = "",
+    val agent: String = "",
     val rememberCode: Boolean = false,
     val trusted: Boolean = false,
     val message: String = "",
@@ -51,7 +52,7 @@ class SessionService : Service() {
     private var engine: ControlEngine? = null
     private var bar: ControlBar? = null
     private var changing = false
-    private var pendingCode: String? = null
+    private var pendingPair: SavedPair? = null
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = end("息屏已断开")
     }
@@ -86,20 +87,22 @@ class SessionService : Service() {
     }
 
     private fun connect(intent: Intent) {
-        val host = intent.getStringExtra("host")
+        val address = intent.getStringExtra("host").orEmpty()
+        val host = address.takeUnless { intent.getBooleanExtra("passive", false) }
         val port = intent.getIntExtra("port", 7878)
         val backend = intent.getStringExtra("backend") ?: return
         val code = intent.getStringExtra("code").orEmpty()
         val pairing = Pairing(code)
         val rememberCode = intent.getBooleanExtra("remember", false)
         val overlay = intent.getBooleanExtra("overlay", false)
-        pendingCode = if (rememberCode) code else null
+        val name = intent.getStringExtra("name").orEmpty()
+        pendingPair = if (rememberCode) SavedPair(code, null, name, address, port, host == null) else null
         val connection = PhoneLink(host, port, pairing, backend, Build.MODEL)
         link = connection
         val initial = SessionState(
             if (host == null) Phase.LISTENING else Phase.DIALING,
             host?.let { "$it:$port" } ?: "端口 $port",
-            pairing.fingerprint, backend, rememberCode = rememberCode, id = System.nanoTime()
+            pairing.fingerprint, backend, agent = name, rememberCode = rememberCode, id = System.nanoTime()
         )
         try {
             publish(initial)
@@ -113,7 +116,7 @@ class SessionService : Service() {
                     onPaired = { peer ->
                         launch(Dispatchers.Main) {
                             val trusted = rememberCode && withContext(Dispatchers.IO) {
-                                PairStore(applicationContext).load()?.trusts(code, backend) == true
+                                PairStore(applicationContext).all().any { it.trusts(code, backend) }
                             }
                             if (link === connection) {
                                 publish(initial.copy(phase = Phase.PAIRED, peer = peer, trusted = trusted))
@@ -155,11 +158,12 @@ class SessionService : Service() {
                     "accessibility" -> check(AccessState.accessibilityReady()) { "请启用无障碍服务" }
                     "shizuku" -> check(AccessState.shizukuReady()) { "请启动并授权 Shizuku" }
                 }
-                val code = pendingCode
-                pendingCode = null
-                if (code != null && !paired.trusted) {
+                val pair = pendingPair
+                pendingPair = null
+                if (pair != null) {
                     withContext(Dispatchers.IO) {
-                        PairStore(applicationContext).save(code, if (trust) paired.backend else null)
+                        val grant = if (trust && !paired.trusted) paired.backend else null
+                        PairStore(applicationContext).save(pair, approvedBackend = grant)
                     }
                     if (link !== connection) return@launch
                 }
@@ -213,7 +217,8 @@ class SessionService : Service() {
 
     private fun publish(state: SessionState) {
         val immutable = PendingIntent.FLAG_IMMUTABLE
-        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), immutable)
+        val open = PendingIntent.getActivity(this, 0,
+            Intent(this, MainActivity::class.java).setAction(SHOW_CONNECTION), immutable)
         val stop = PendingIntent.getService(this, 0, Intent(this, SessionService::class.java).setAction(STOP), immutable)
         val notification = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_link)
@@ -236,7 +241,7 @@ class SessionService : Service() {
     private fun end(message: String) {
         val old = link
         link = null
-        pendingCode = null
+        pendingPair = null
         changing = false
         engine?.close()
         engine = null

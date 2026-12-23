@@ -4,6 +4,7 @@ import { parseArgs } from "node:util";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { Bridge } from "./bridge.js";
 import { loadIdentity, pairingCode } from "./identity.js";
+import { copyPairingCode, terminalQr } from "./pairing.js";
 import { createMcpServer } from "./tools.js";
 
 async function main() {
@@ -14,12 +15,19 @@ async function main() {
       port: { type: "string", default: "7878" },
       "state-dir": { type: "string", default: join(homedir(), ".adrive") },
       pairing: { type: "boolean" },
+      qr: { type: "boolean" },
+      copy: { type: "boolean" },
       help: { type: "boolean" },
     },
   });
   if (values.help) {
-    console.log("node dist/index.js [--listen HOST | --connect HOST] [--port 7878] [--state-dir DIR] [--pairing]");
+    console.log("node dist/index.js [--listen HOST | --connect HOST] [--port 7878] [--state-dir DIR]");
+    console.log("node dist/index.js (--qr | --copy | --pairing) [--state-dir DIR]");
+    console.log("--qr 显示配对二维码，--copy 复制配对码，--pairing 打印配对码。");
     return;
+  }
+  if ([values.pairing, values.qr, values.copy].filter(Boolean).length > 1) {
+    throw new Error("--qr、--copy 和 --pairing 只能选择一项。");
   }
   if (values.listen !== undefined && values.connect !== undefined) {
     throw new Error("Specify either --listen or --connect.");
@@ -30,8 +38,9 @@ async function main() {
     throw new Error("Expected a host and a port from 1 to 65535.");
   }
   const identity = await loadIdentity(values["state-dir"]);
-  if (values.pairing) {
-    console.log(pairingCode(identity));
+  if (values.pairing || values.qr || values.copy) {
+    const code = pairingCode(identity);
+    console.log(values.qr ? terminalQr(code) : values.copy ? copyPairingCode(code) : code);
     return;
   }
 
