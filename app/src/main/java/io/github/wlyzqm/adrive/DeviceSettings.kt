@@ -19,7 +19,8 @@ import top.yukonga.miuix.kmp.extra.SuperSwitch
 @Composable
 internal fun DeviceSettings(
     mode: Int, ready: Boolean, checking: Boolean, editable: Boolean, hasTrust: Boolean,
-    revision: Int, overlay: Boolean, onMode: (Int) -> Unit, onAuthorize: () -> Unit,
+    revision: Int, overlay: Boolean, commands: Boolean, onMode: (Int) -> Unit,
+    onCommands: (Boolean) -> Unit, onAuthorize: () -> Unit,
     onOverlay: (Boolean) -> Unit, onSettings: (String, Boolean) -> Unit
 ) {
     val context = LocalContext.current
@@ -50,12 +51,21 @@ internal fun DeviceSettings(
             1 -> "需先启动 Shizuku"
             else -> "通过 su 管理器授权"
         }, enabled = editable || ready, onClick = if (editable && (!ready || mode == 0)) onAuthorize else null)
+        if (mode != 0) {
+            SuperSwitch(checked = commands, onCheckedChange = onCommands, title = "允许设备命令",
+                summary = if (mode == 2) "限定设备诊断和应用管理。高级 Root 命令另需在手机上验证身份"
+                    else "仅允许指定的设备诊断和应用管理命令",
+                enabled = editable)
+        }
     }
     pending?.let { next ->
         Prompt("切换到 ${names[next]}？", "切换", { pending = null }, {
             if (editable) onMode(next)
             pending = null
-        }) { Text("所有连接都会使用新的操控方式，已信任的 Agent 申请操控时仍免确认。") }
+        }) {
+            Text("所有连接都会使用新的操控方式，已信任的 Agent 申请操控时仍免确认。" +
+                if (commands) "切换后将关闭设备命令。" else "")
+        }
     }
     Section("权限与提醒")
     Card(Modifier.fillMaxWidth()) {

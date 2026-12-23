@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import io.github.wlyzqm.adrive.control.AccessState
+import io.github.wlyzqm.adrive.control.CommandAccess
 import io.github.wlyzqm.adrive.control.ControlEngine
 import io.github.wlyzqm.adrive.control.DriveAccessibilityService
 import kotlinx.coroutines.*
@@ -30,6 +31,10 @@ internal data class SessionState(
     val agent: String = "",
     val rememberCode: Boolean = false,
     val trusted: Boolean = false,
+    val commands: Boolean = false,
+    val rootState: String = "off",
+    val rootCommand: String = "",
+    val rootRequest: Long = 0L,
     val message: String = "",
     val id: Long = 0
 )
@@ -42,6 +47,9 @@ class SessionService : Service() {
         const val PAUSE = "pause"
         const val RESUME = "resume"
         const val STOP = "stop"
+        const val ROOT_ALLOW = "root_allow"
+        const val ROOT_DENY = "root_deny"
+        const val ROOT_REVOKE = "root_revoke"
         private const val CHANNEL = "control"
         private val current = MutableStateFlow(SessionState())
         internal val state = current.asStateFlow()
@@ -52,6 +60,8 @@ class SessionService : Service() {
     private var request: PhoneLink.Control? = null
     private var savedPair: SavedPair? = null
     private var engine: ControlEngine? = null
+    private var permissions: CommandAccess? = null
+    private var rootTimeout: Job? = null
     private var bar: ControlBar? = null
     private var changing = false
     private val screenOff = object : BroadcastReceiver() {
@@ -87,6 +97,8 @@ class SessionService : Service() {
                 }
                 PAUSE -> if (state.phase == Phase.ACTIVE) toggle()
                 RESUME -> if (state.phase == Phase.PAUSED) toggle()
+                ROOT_ALLOW, ROOT_DENY, ROOT_REVOKE ->
+                    rootDecision(intent.getLongExtra("rootRequest", 0L), intent.action)
                 STOP -> end("已停止")
             }
         }
@@ -114,7 +126,8 @@ class SessionService : Service() {
         val initial = SessionState(
             if (host == null) Phase.LISTENING else Phase.DIALING,
             host?.let { "$it:$port" } ?: "端口 $port",
-            pairing.fingerprint, backend, agent = pair.label, rememberCode = rememberCode, id = System.nanoTime()
+            pairing.fingerprint, backend, agent = pair.label, rememberCode = rememberCode, id = System.nanoTime(),
+            commands = backend in listOf("root", "shizuku") && intent.getBooleanExtra("commands", false)
         )
         scope.launch {
             try {
@@ -198,7 +211,9 @@ class SessionService : Service() {
                         { if (request === offer) toggle() },
                         { if (request === offer) end("已停止") }).also { it.show() }
                 }
-                val control = ControlEngine(applicationContext, paired.backend)
+                val access = CommandAccess(paired.backend, paired.commands)
+                permissions = access
+                val control = newEngine(offer, access)
                 engine = control
                 val pair = savedPair
                 val ready = withContext(Dispatchers.IO) {
@@ -208,15 +223,64 @@ class SessionService : Service() {
                 }
                 if (!ready || request !== offer || !offer.current()) return@launch
                 savedPair = pair?.copy(trusted = trust)
-                publish(paired.copy(phase = Phase.ACTIVE, trusted = savedPair?.trusted == true))
+                publish(current.value.copy(phase = Phase.ACTIVE, trusted = savedPair?.trusted == true))
             } catch (e: Exception) {
                 if (request === offer && offer.current()) end(e.message ?: "启动失败")
             }
         }
     }
 
+    private fun newEngine(offer: PhoneLink.Control, access: CommandAccess) =
+        ControlEngine(applicationContext, current.value.backend, access) { command ->
+            // This callback originates on the socket worker. Do not retain an operation
+            // to execute after verification, only its display text.
+            scope.launch {
+                if (request !== offer || !offer.current() || permissions !== access || access.state != "pending") {
+                    return@launch
+                }
+                val id = access.requestId
+                publish(current.value.copy(rootState = "pending", rootCommand = command, rootRequest = id))
+                if (current.value.phase == Phase.PAUSED || !unlocked()) {
+                    rootDecision(id, ROOT_DENY)
+                    return@launch
+                }
+                rootTimeout = scope.launch {
+                    delay(60_000)
+                    if (permissions === access) rootDecision(id, ROOT_DENY)
+                }
+            }
+        }
+
+    private fun rootDecision(id: Long, action: String?) {
+        val state = current.value
+        val offer = request ?: return
+        val access = permissions ?: return
+        if (!offer.current() || state.backend != "root" || !state.commands || state.rootRequest != id) return
+        if (action == ROOT_REVOKE) {
+            if (!access.revoke(id)) return
+            engine?.revokeRoot()
+        } else {
+            val allow = action == ROOT_ALLOW && state.phase == Phase.ACTIVE && unlocked() &&
+                getSystemService(KeyguardManager::class.java)!!.isDeviceSecure
+            if (!access.decide(id, allow)) return
+        }
+        rootTimeout?.cancel()
+        rootTimeout = null
+        publish(state.copy(rootState = access.state, rootCommand = ""))
+        scope.launch(Dispatchers.IO) {
+            try {
+                offer.reportRoot(access.state)
+            } catch (_: IOException) {
+                withContext(Dispatchers.Main.immediate) {
+                    if (request === offer) end("发送授权状态失败，已断开")
+                }
+            }
+        }
+    }
+
     private fun toggle() {
         val offer = request ?: return
+        if (current.value.rootState == "pending") rootDecision(current.value.rootRequest, ROOT_DENY)
         val state = current.value
         if (!offer.current() || changing || state.phase !in listOf(Phase.ACTIVE, Phase.PAUSED)) return
         changing = true
@@ -231,7 +295,7 @@ class SessionService : Service() {
                     withContext(Dispatchers.IO) { offer.announcePause() }
                 } else {
                     check(unlocked()) { "请解锁手机" }
-                    val control = ControlEngine(applicationContext, state.backend)
+                    val control = newEngine(offer, checkNotNull(permissions))
                     engine = control
                     withContext(Dispatchers.IO) { offer.resume(control::execute) }
                     if (request !== offer || !offer.current()) return@launch
@@ -254,6 +318,11 @@ class SessionService : Service() {
             Intent(this, SessionService::class.java).setAction(name).putExtra("id", state.id), immutable)
         val detail = when (state.phase) {
             Phase.PAIRED -> "${state.agent} 请求操控，点按查看并确认"
+            Phase.ACTIVE, Phase.PAUSED -> when (state.rootState) {
+                "pending" -> "${state.agent} 申请高级 Root 命令，点按验证"
+                "granted" -> "${state.agent} · 本次已允许高级 Root 命令"
+                else -> state.peer
+            }
             Phase.STANDBY -> "${state.agent} 已连接，等待操控申请"
             else -> state.message.ifBlank { state.peer }
         }
@@ -277,6 +346,10 @@ class SessionService : Service() {
     private fun clearControl() {
         request?.blockRequests()
         request = null
+        rootTimeout?.cancel()
+        rootTimeout = null
+        permissions?.close()
+        permissions = null
         changing = false
         engine?.close()
         engine = null
@@ -286,7 +359,8 @@ class SessionService : Service() {
 
     private fun standby() {
         clearControl()
-        publish(current.value.copy(phase = Phase.STANDBY, trusted = savedPair?.trusted == true, id = System.nanoTime()))
+        publish(current.value.copy(phase = Phase.STANDBY, trusted = savedPair?.trusted == true, id = System.nanoTime(),
+            rootState = "off", rootCommand = "", rootRequest = 0L))
     }
 
     private fun end(message: String) {

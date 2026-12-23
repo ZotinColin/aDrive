@@ -1,5 +1,7 @@
 package io.github.wlyzqm.adrive
 
+import io.github.wlyzqm.adrive.control.CommandAccess
+import io.github.wlyzqm.adrive.control.DeviceInvocation
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.Dispatchers
@@ -109,7 +111,7 @@ class PhoneLinkTest {
             }
             val invitation = if (phoneDials) mcp.call("pairing", JSONObject().put("format", "text")).data() else null
             val link = PhoneLink(if (phoneDials) host else null, port,
-                Pairing(invitation?.getString("code") ?: code), "accessibility", "测试机",
+                Pairing(invitation?.getString("code") ?: code), if (phoneDials) "accessibility" else "root", "测试机",
                 invitation?.getLong("expiresAt") ?: 0L)
             try {
                 val online = Channel<String>(Channel.UNLIMITED)
@@ -136,6 +138,33 @@ class PhoneLinkTest {
                 assertTrue(mcp.call("tap", tap).getBoolean("isError"))
                 rejected.release()
                 mcp.await("standby")
+                if (!phoneDials) {
+                    // Real TLS/stdio exchange. Substitute a harmless test result for the Android process.
+                    val access = CommandAccess("root", true)
+                    val elevated = offer()
+                    assertTrue(elevated.approve(access.capabilities) { op, args ->
+                        check(op == "command")
+                        val run = access.authorize(DeviceInvocation(args).elevated)
+                        val response = JSONObject().put("executed", run)
+                        if (!run) response.put("state", "awaiting_root")
+                        JSONObject().put("data", response)
+                    })
+                    mcp.await("ready")
+                    val args = JSONObject("""{"argv":["id","-u"],"privilege":"root"}""")
+                    assertFalse(mcp.call("command", args).data().getBoolean("executed"))
+                    assertEquals("pending", mcp.status().getString("rootState"))
+                    assertTrue(access.decide(access.requestId, true))
+                    elevated.reportRoot(access.state)
+                    withTimeout(3_000) {
+                        while (mcp.status().getString("rootState") != "granted") delay(20)
+                    }
+                    repeat(2) { assertTrue(mcp.call("command", args).data().getBoolean("executed")) }
+                    mcp.call("disconnect")
+                    assertTrue(withTimeout(3_000) { releases.receive() } === elevated)
+                    mcp.await("standby")
+                    access.close()
+                    assertFalse(mcp.status().has("rootState"))
+                }
                 val active = offer()
                 assertFalse(rejected.approve(listOf("tap")) { _, _ -> error("过期授权") })
                 assertTrue(active.approve(listOf("tap")) { op, args ->

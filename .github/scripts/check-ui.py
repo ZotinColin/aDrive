@@ -64,7 +64,16 @@ def main():
     tap(start["添加连接"])
     agent = screen("扫码配对", "粘贴配对码", "设置")
     tap(agent["设置"])
-    settings = screen("操控方式")
+    settings = screen("操控方式", "Root")
+    assert "允许设备命令" not in settings
+    tap(settings["Root"])
+    root = screen("允许设备命令", "Shizuku")
+    capture("3-root")
+    tap(root["Shizuku"])
+    shizuku = screen("允许设备命令", "无障碍", "授权Shizuku")
+    tap(shizuku["无障碍"])
+    settings = screen("操控方式", "授权无障碍")
+    assert "允许设备命令" not in settings
     if not {"关于 aDrive", "检查更新"}.intersection(settings):
         adb("shell", "input", "swipe", "360", "1220", "360", "360", "350")
         screen("检查更新")

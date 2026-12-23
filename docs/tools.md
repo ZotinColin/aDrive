@@ -11,7 +11,7 @@
 | `disconnected` | 手机尚未接入 Bridge。检查手机连接和网络，无需重复配对 |
 | `standby` | 手机在线待命。用户需要操作手机时，调用一次 `adrive_request_control` |
 | `awaiting_confirmation` | 等待手机确认，随后用 `adrive_status` 检查结果。用户拒绝后请勿反复申请 |
-| `ready` | 可按 `capabilities` 列出的能力读屏和操控，一次执行一条操作 |
+| `ready` | 可按 `capabilities` 列出的能力逐条操作。`rootState=pending` 时须等待手机验证 |
 | `paused` | 仅手机端可恢复。恢复后重新读屏 |
 | `busy` | 其他客户端正在申请或使用控制权，等待对方释放 |
 | `releasing` | 等待手机确认释放 |
@@ -25,6 +25,12 @@
 在手机「设置」选择无障碍并授权。连接后，调用 `adrive_inspect({"compact":true})` 获取控件文字、描述、资源 ID、交互属性及可见区域中心坐标。例如，若目标控件返回 `{"text":"搜索","clickable":true,"x":300,"y":124}`，可调用 `adrive_tap({"x":300,"y":124})`，然后再读一次控件确认结果。使用原屏坐标时省略 `frame`。纯文本模型可以省略截图和 `captureAfterMs`。
 
 未启用 `compact` 时仍返回原始字段和边界。Shizuku 和 Root 只提供前台窗口信息。游戏、自绘画布等界面可能没有可用控件，此时无法靠控件文字定位，请勿猜测坐标。
+
+## 设备命令
+
+`capabilities` 含 `command` 时，可用 `adrive_command({"argv":["dumpsys","battery"]})` 查询电池状态。完整参数和示例见[设备命令清单](commands.md)。
+
+`root_command` 表示手机支持二次验证。仅在用户明确要求时传入 `privilege: "root"`。返回 `awaiting_root` 表示命令尚未执行。验证期间可查询状态或释放控制权。确认 `state=ready` 且 `rootState=granted` 后，再次调用工具执行命令。若为 `denied`，请勿重试。
 
 ## 截图定位
 
@@ -43,7 +49,7 @@
 
 | 工具 | 参数与结果 |
 | --- | --- |
-| `adrive_status` | 查看连接方向、地址、设备、操控方式、授权状态和可用能力 |
+| `adrive_status` | 查看连接方向、地址、设备、操控方式和可用能力。支持高级命令时，仅控制者在 `ready` 或 `paused` 下可见 `rootState` |
 | `adrive_pairing` | `format` 默认 `qr`，返回 PNG 二维码。`text` 返回 JSON 邀请，`help` 仅显示步骤 |
 | `adrive_request_control` | 申请控制并立即返回当前状态。收到 `ready` 后才能读屏或操作 |
 | `adrive_disconnect` | 取消本客户端的申请或释放控制权，暂停期间也可用 |
@@ -54,6 +60,7 @@
 | `adrive_text` | 先聚焦输入框，再传 `text`，长度 1–1024。无障碍会替换全部文本，Shizuku 和 Root 模拟按键，仅支持英文字母、数字、空格和 `._@+,:/-` |
 | `adrive_key` | `key` 可取 `back`、`home`、`recents`、`enter`、`delete` |
 | `adrive_launch` | 传入 Android 应用包名 `packageName`，打开其桌面启动入口 |
+| `adrive_command` | `argv` 逐项传入命令名和参数。`privilege` 默认 `shell`，可选 `root`。命令执行后重新截图定位 |
 
 手机先裁剪再缩放，保留原始比例，不放大小图。输出高度最多 4096 像素，JPEG 上限 6 MiB。只需查看局部时，用 `crop` 减少传输和无关内容。
 

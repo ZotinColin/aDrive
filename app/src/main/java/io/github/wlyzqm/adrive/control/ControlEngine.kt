@@ -2,6 +2,8 @@ package io.github.wlyzqm.adrive.control
 
 import android.app.KeyguardManager
 import android.content.Context
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -18,7 +20,12 @@ import java.io.Closeable
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** One engine per locally approved session. Calls are serialized by PhoneLink. */
-class ControlEngine(context: Context, private val backend: String) : Closeable {
+internal class ControlEngine(
+    context: Context,
+    private val backend: String,
+    private val permissions: CommandAccess,
+    private val requestRoot: (String) -> Unit
+) : Closeable {
     private val app = context.applicationContext
     private val closed = AtomicBoolean()
     private val privileged = when (backend) {
@@ -28,7 +35,34 @@ class ControlEngine(context: Context, private val backend: String) : Closeable {
     }
     private var latest: Frame? = null
     private var lastScreenshot = 0L
-    val capabilities = listOf("screenshot", "inspect", "tap", "swipe", "key", "text", "launch")
+    val capabilities = listOf("screenshot", "inspect", "tap", "swipe", "key", "text", "launch") +
+        permissions.capabilities
+
+    fun revokeRoot() { privileged?.revokeRoot() }
+
+    @Suppress("DEPRECATION")
+    private fun command(args: JSONObject): JSONObject {
+        val runner = checkNotNull(privileged) { "无障碍模式不支持设备命令" }
+        val item = DeviceInvocation(args)
+        DeviceCommands.thirdPartyTarget(item.tokens)?.let { name ->
+            val info = try {
+                app.packageManager.getApplicationInfo(name, 0)
+            } catch (_: PackageManager.NameNotFoundException) {
+                error("应用未安装或 aDrive 无法核实应用身份")
+            }
+            val system = ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP
+            check(info.packageName == name && info.flags and system == 0 && info.uid != app.applicationInfo.uid &&
+                info.uid % 100000 >= android.os.Process.FIRST_APPLICATION_UID) { "仅允许维护已安装的第三方应用" }
+        }
+        latest = null
+        val data = if (!permissions.authorize(item.elevated)) {
+            requestRoot(item.tokens.joinToString(" "))
+            JSONObject().put("state", "awaiting_root").put("executed", false)
+        } else {
+            runner.command(item, permissions)
+        }
+        return JSONObject().put("data", data)
+    }
 
     private fun access(): DriveAccessibilityService {
         check(!closed.get() && backend == "accessibility") { "会话已停止" }
@@ -47,9 +81,11 @@ class ControlEngine(context: Context, private val backend: String) : Closeable {
     }
 
     fun execute(op: String, args: JSONObject): JSONObject {
-        require(op in capabilities) { "不支持的操作" }
+        permissions.checkInteractive()
+        require(op in capabilities && op != "root_command") { "不支持的操作" }
         if (op == "screenshot") return screenshot(args)
         val screen = readScreen()
+        if (op == "command") return command(args)
         if (op == "inspect") {
             val data = if (privileged == null) access().inspect() else {
                 val focus = privileged.run("inspect").lineSequence().map { it.trim() }

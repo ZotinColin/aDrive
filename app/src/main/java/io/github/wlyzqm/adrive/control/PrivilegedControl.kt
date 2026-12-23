@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.os.IBinder
 import android.os.ParcelFileDescriptor
+import org.json.JSONObject
 import rikka.shizuku.Shizuku
 import java.io.Closeable
 import java.io.File
@@ -70,8 +71,15 @@ internal class CommandRunner(private val root: Boolean) : Closeable {
 // Constructed by Shizuku via its public no-argument constructor in a separate process.
 class DriveUserService : IControlService.Stub() {
     private val commands = CommandRunner(root = false)
+    private val diagnostics = DeviceRunner()
     override fun execute(operation: String, parameters: Array<String>) = commands.open(operation, parameters)
+    override fun diagnostic(parameters: Array<String>): String {
+        val uid = android.os.Process.myUid()
+        check(uid == 0 || uid == 2000) { "无法确认 Shizuku 身份" }
+        return diagnostics.run(parameters.toList(), elevated = false, shellService = uid == 2000)
+    }
     override fun destroy() {
+        diagnostics.close()
         commands.close()
         exitProcess(0)
     }
@@ -79,6 +87,7 @@ class DriveUserService : IControlService.Stub() {
 
 internal class PrivilegedControl(context: Context, root: Boolean) : Closeable, ServiceConnection {
     private val local = if (root) CommandRunner(root = true) else null
+    private val diagnostics = if (root) DeviceRunner() else null
     private val args = Shizuku.UserServiceArgs(ComponentName(context, DriveUserService::class.java))
         .daemon(false).processNameSuffix("control")
     private val remote = CompletableFuture<IControlService>()
@@ -102,13 +111,27 @@ internal class PrivilegedControl(context: Context, root: Boolean) : Closeable, S
         }
     }
 
-    private fun stream(op: String, inputs: Array<out String>): InputStream {
-        val fd = local?.open(op, inputs) ?: run {
-            bind()
-            val service = remote.get(6, TimeUnit.SECONDS)
-            check(!closed && service.asBinder().pingBinder()) { "Shizuku 服务已断开" }
-            service.execute(op, inputs)
+    private fun service(): IControlService {
+        bind()
+        val service = remote.get(6, TimeUnit.SECONDS)
+        check(!closed && service.asBinder().pingBinder()) { "Shizuku 服务已断开" }
+        return service
+    }
+
+    fun command(item: DeviceInvocation, access: CommandAccess): JSONObject {
+        val response = if (diagnostics != null) {
+            diagnostics.run(item.tokens, item.elevated, shellService = false) { access.state == "granted" }
+        } else {
+            check(!item.elevated) { "Shizuku 不接受 Root 命令" }
+            service().diagnostic(item.tokens.toTypedArray())
         }
+        return JSONObject(response)
+    }
+
+    fun revokeRoot() = diagnostics?.cancel()
+
+    private fun stream(op: String, inputs: Array<out String>): InputStream {
+        val fd = local?.open(op, inputs) ?: service().execute(op, inputs)
         return ParcelFileDescriptor.AutoCloseInputStream(fd)
     }
 
@@ -131,6 +154,7 @@ internal class PrivilegedControl(context: Context, root: Boolean) : Closeable, S
     @Synchronized
     override fun close() {
         closed = true
+        diagnostics?.close()
         local?.close()
         remote.cancel(true)
         if (bound) {

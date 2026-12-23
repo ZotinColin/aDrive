@@ -90,6 +90,7 @@ class MainActivity : ComponentActivity() {
         var credits by rememberSaveable { mutableStateOf(false) }
         var busy by remember { mutableStateOf(true) }
         var mode by remember { mutableIntStateOf(prefs.getInt("mode", 0).coerceIn(modes.indices)) }
+        var commands by remember { mutableStateOf(prefs.getBoolean("commands", false)) }
         var overlay by remember { mutableStateOf(prefs.getBoolean("overlay", true)) }
         var revision by remember { mutableIntStateOf(0) }
         var root by remember { mutableStateOf(false) }
@@ -109,6 +110,9 @@ class MainActivity : ComponentActivity() {
                 open(Page.START)
                 showConnection = false
             }
+        }
+        LaunchedEffect(session.rootState) {
+            if (session.rootState == "pending") open(Page.START)
         }
         LaunchedEffect(session.phase, session.id) {
             if (session.phase == Phase.PAIRED) open(Page.START)
@@ -191,6 +195,7 @@ class MainActivity : ComponentActivity() {
             open(Page.START)
             val intent = Intent(this, SessionService::class.java).setAction(SessionService.CONNECT)
                 .putExtra("backend", modes[mode]).putExtra("code", pair.code)
+                .putExtra("commands", commands && mode != 0)
                 .putExtra("expiresAt", offer.expiresAt)
                 .putExtra("name", pair.name).putExtra("remember", keep)
                 .putExtra("host", pair.host).putExtra("passive", pair.passive)
@@ -221,6 +226,10 @@ class MainActivity : ComponentActivity() {
             startService(Intent(this, SessionService::class.java).setAction(action).putExtra("id", session.id))
             if (action == SessionService.RESUME) moveTaskToBack(true)
         }
+        fun rootAction(action: String) {
+            startService(Intent(this, SessionService::class.java).setAction(action)
+                .putExtra("id", session.id).putExtra("rootRequest", session.rootRequest))
+        }
 
         val current = page ?: return
         val landing = if (idle && last == null) Page.AGENT else Page.START
@@ -231,7 +240,7 @@ class MainActivity : ComponentActivity() {
             horizontalAlignment = Alignment.CenterHorizontally) {
             val body = Modifier.weight(1f).widthIn(max = 580.dp).fillMaxWidth()
             if (current == Page.START) {
-                StartPanel(body, last, session, busy || checking) {
+                StartPanel(body, last, session, busy || checking, onRevokeRoot = { rootAction(SessionService.ROOT_REVOKE) }) {
                     when {
                         !idle -> command(SessionService.STOP)
                         last != null -> connect(last, true, 0L)
@@ -262,10 +271,14 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         DeviceSettings(mode, ready, checking, idle && !busy && !checking, records.any { it.trusted },
-                            revision, overlay && canDraw, onMode = {
+                            revision, overlay && canDraw, commands, onMode = {
                                 mode = it
                                 root = false
-                                prefs.edit().putInt("mode", it).apply()
+                                commands = false
+                                prefs.edit().putInt("mode", it).putBoolean("commands", false).apply()
+                            }, onCommands = {
+                                commands = it
+                                prefs.edit().putBoolean("commands", it).apply()
                             }, onAuthorize = ::authorize, onOverlay = {
                                 if (it && !canDraw) settings(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, true)
                                 overlay = it
@@ -284,6 +297,11 @@ class MainActivity : ComponentActivity() {
                     .putExtra("overlay", overlay && canDraw).putExtra("trust", trust).putExtra("id", session.id))
                 moveTaskToBack(true)
             })
+        }
+        if (session.rootState == "pending") {
+            key(session.id, session.rootRequest) {
+                RootApproval(this, session, resumed, ::rootAction)
+            }
         }
     }
 }

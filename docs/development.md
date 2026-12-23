@@ -10,7 +10,7 @@ npm test --prefix mcp
 ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
 ```
 
-`npm test` 会先编译 TypeScript，再测试两种连接方向、控制权互斥、一次性邀请和超时释放。`mcp/test/daemon.test.js` 会启动独立 Bridge 和两个 stdio 客户端，实际解码 MCP 返回的二维码并检查服务退出。CI 在 Ubuntu 和 Windows 上运行这项测试。
+`npm test` 会先编译 TypeScript，再测试两种连接方向、控制权互斥、一次性邀请、超时释放、设备命令和 Root 验证状态。`mcp/test/daemon.test.js` 会启动独立 Bridge 和多个 stdio 客户端，实际解码 MCP 返回的二维码并检查服务退出。CI 在 Ubuntu 和 Windows 上运行这项测试。
 
 仅编译 MCP 可用 `npm run build --prefix mcp`。缺少 `mcp/dist/index.js` 时，Android JVM 测试会跳过 Kotlin 与 Node 的联调，CI 会检查跳过项。
 
@@ -30,6 +30,8 @@ Bridge 独立维护手机连接，只有 stdio 进程加载 MCP SDK。默认身�
 | `MainActivity.kt`、`StartPanel.kt`、`AgentPanel.kt`、`DeviceSettings.kt`、`About.kt` | Compose 与 Miuix 界面 |
 | `PairingOffer.kt`、`PairStore.kt` | 邀请解析、连接记录和信任 |
 | `SessionService.kt`、`PhoneLink.kt`、`ControlBar.kt` | Android 前台服务、连接、受控状态和悬浮控制条 |
+| `RootApproval.kt`、`control/CommandAccess.kt` | 手机端身份验证和本次受控的命令权限 |
+| `control/DeviceCommands.kt`、`control/DeviceRunner.kt` | 设备命令清单、执行身份、超时和输出限制 |
 | `control/` | 控件读取、特权命令、截图和坐标映射 |
 
 Android 代码位于 `app/src/main/java/io/github/wlyzqm/adrive/`。新增操作时同步更新工具参数、手机端能力列表、参数校验和测试。Shizuku 和 Root 仅接受限定命令。
@@ -46,14 +48,22 @@ Android 代码位于 `app/src/main/java/io/github/wlyzqm/adrive/`。新增操作
 
 手机每 15 秒发送 `ping`，Bridge 回复 `pong`，心跳超时为 45 秒。网络中断会清除本次授权，重连后回到待命，不重放操作。
 
+### 设备命令扩展
+
+0.3.0 沿用协议 v2。手机启用设备命令后，Shizuku 在 `ready.capabilities` 中声明 `command`，Root 另声明 `root_command`。后者仅表示支持申请。两种权限都通过 `op: "command"` 发送，参数为 `argv` 和 `privilege`。MCP 与 Bridge 共用参数校验，手机按[命令清单](commands.md)匹配完整参数组合，并在执行前核验身份。
+
+每次受控独立创建 `CommandAccess`。首次 Root 请求返回 `{"state":"awaiting_root","executed":false}`，手机只保留供用户核对的命令文本。手机通过 `root_status` 回报验证结果，`id` 对应 `control.id`，与操作的 `request.id` 分开。Bridge 忽略其他受控会话的通知。验证期间两端禁止远程操作，60 秒未完成则拒绝。验证通过后需重新发起命令。
+
+维护操作由 `ControlEngine` 核验目标是否为可维护的第三方应用。普通命令要求 UID 2000，高级命令要求 UID 0。`DeviceRunner` 合并标准输出和错误输出，最多保留 32 KiB，执行限时 15 秒。
+
 ## 验收与发布
 
 [构建工作流](../.github/workflows/android.yml) 按变更范围在 Android 14 模拟器上用临时签名副本测试启动、页签和空态跳转，截图保存到 `aDrive-ui`。真机另验两种连接方向、扫码与粘贴、断网重连、信任与撤销、三种操控方式和悬浮条。确认待命和暂停时不能读屏，恢复后旧截图坐标失效，息屏或停止后连接关闭。
 
 发布前同步 Android 的 `versionName`、`versionCode`，以及 MCP 的 `package.json`、锁文件和 `src/config.ts` 版本。在 `docs/releases/` 添加对应版本说明。CI 的 `aDrive-distribution` 构件包含以下文件。
 
-- `aDrive-unsigned.apk` 来自 `app/build/outputs/apk/release/app-release-unsigned.apk`，已检查对齐。用发布密钥签名为 `aDrive-0.2.0.apk`，再用 `apksigner verify` 验证。
-- `aDrive-mcp-0.2.0.zip` 包含 `adrive`、`adrive.cmd`、编译结果、生产依赖、文档和许可证。
+- `aDrive-unsigned.apk` 来自 `app/build/outputs/apk/release/app-release-unsigned.apk`，已检查对齐。用发布密钥签名为 `aDrive-0.3.0.apk`，再用 `apksigner verify` 验证。
+- `aDrive-mcp-0.3.0.zip` 包含 `adrive`、`adrive.cmd`、编译结果、生产依赖、文档和许可证。
 - `SHA256SUMS` 发布前按顺序用签名后的 APK 和 MCP 压缩包重新生成。
 
 [发布工作流](../.github/workflows/release.yml) 由临时分支 `release-upload/v<版本号>` 触发。从已验证的 main 提交派生，仅增加一次提交，在 `distribution/` 放入两个发布包和新校验文件。工作流核对主分支、证书指纹、版本和校验值，将标签和 Release 指向源代码提交。发布后核对下载文件并清理临时分支。发布密钥、主机身份和配对凭据均不得提交或打包。

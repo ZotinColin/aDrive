@@ -89,7 +89,8 @@ async function requestControl(call, read) {
 test("主动连接，校验身份、手机确认、截图、暂停与恢复、输入及断线撤权", { timeout: 15_000 }, async t => {
   const { client, call, status, phone, token } = await fixture(t, "listen");
   const { tools } = await client.listTools();
-  assert.equal(tools.length, 11);
+  assert.equal(tools.length, 12);
+  assert.ok(tools.some(tool => tool.name === "adrive_command"));
   assert.equal(tools.some(tool => /shell|pause|resume/.test(tool.name)), false);
   const instructions = (await call("pairing", { format: "help" })).content[0].text;
   assert.equal(instructions.includes(token), false);
@@ -181,14 +182,17 @@ test("主动连接，校验身份、手机确认、截图、暂停与恢复、�
 });
 
 test("精简读屏只在 MCP 处理，保留原始模式并按屏幕内可见区域定位", { timeout: 15_000 }, async t => {
-  const { call, phone } = await fixture(t, "listen");
+  const { call, phone, status } = await fixture(t, "listen");
   const { send, read, hello } = await phone();
   send(hello);
   assert.equal((await read()).type, "paired");
   const id = await requestControl(call, read);
-  send({ type: "ready", id, capabilities: ["inspect"] });
+  send({ type: "ready", id, capabilities: ["inspect", "command", "root_command"] });
   send({ type: "ping" });
   assert.equal((await read()).type, "pong");
+  // Accessibility must never expose command access, even if a phone advertises it.
+  assert.deepEqual((await status()).capabilities, ["inspect"]);
+  assert.equal((await call("command", { argv: ["id"] })).isError, true);
 
   async function inspect(args, data) {
     const pending = call("inspect", args);
@@ -236,6 +240,7 @@ test("被动连接，Bridge 发起 TCP、结束受控回到待命，掉线后需
   send({ type: "ping" });
   assert.equal((await read()).type, "pong");
   assert.equal((await call("inspect")).isError, true);
+  assert.equal((await call("command", { argv: ["id"] })).isError, true);
   const result = call("key", { key: "back" });
   const request = await read();
   assert.equal(request.op, "key");
@@ -253,10 +258,19 @@ test("被动连接，Bridge 发起 TCP、结束受控回到待命，掉线后需
   assert.equal((await read()).type, "pong");
   assert.equal((await status()).state, "standby");
   const id2 = await requestControl(call, read);
-  send({ type: "ready", id: id2, capabilities: ["key"] });
+  send({ type: "ready", id: id2, capabilities: ["key", "command", "root_command"] });
   send({ type: "ping" });
   assert.equal((await read()).type, "pong");
   assert.equal((await status()).state, "ready");
+  assert.deepEqual((await status()).capabilities, ["key", "command"]);
+  assert.equal((await call("command", { argv: ["id"], privilege: "root" })).isError, true);
+  const argv = ["pm", "list", "packages", "-3"];
+  const pending = call("command", { argv });
+  const command = await read();
+  assert.equal(command.op, "command");
+  assert.deepEqual(command.args, { argv, privilege: "shell" });
+  send({ type: "result", id: command.id, ok: true, data: { output: "package:com.example.app" } });
+  assert.equal(JSON.parse((await pending).content[0].text).output, "package:com.example.app");
   const closed = once(socket, "close");
   socket.destroy();
   await closed;
@@ -267,6 +281,107 @@ test("被动连接，Bridge 发起 TCP、结束受控回到待命，掉线后需
   assert.equal((await reconnect.read()).type, "paired");
   assert.equal((await status()).state, "standby");
   assert.equal((await call("key", { key: "back" })).isError, true);
+});
+
+test("命令只接收参数数组，Root 验证期间禁止操作，确认后需显式重发", { timeout: 15_000 }, async t => {
+  const { call, phone, status } = await fixture(t, "listen");
+  const { send, read, hello, sync } = await phone();
+  send({ ...hello, backend: "root" });
+  assert.equal((await read()).type, "paired");
+  const root = { argv: ["id", "-u"], privilege: "root" };
+  const id = await requestControl(call, read);
+  assert.equal((await call("command", root)).isError, true);
+  send({ type: "ready", id, capabilities: ["command", "root_command", "screenshot", "text"] });
+  await sync();
+  assert.equal((await status()).rootState, "off");
+  for (const argv of ["id", [], [""], ["id -u"], ["id\n"], ["id;"], ["|"], ["中文"], ["x".repeat(256)], Array(13).fill("a")]) {
+    assert.equal((await call("command", { argv })).isError, true);
+  }
+  assert.equal((await call("command", { ...root, privilege: "other" })).isError, true);
+
+  const waiting = { state: "awaiting_root", executed: false };
+  const notify = state => send({ type: "root_status", id, state });
+  async function invoke(data, beforeReply) {
+    const response = call("command", root);
+    const request = await read();
+    assert.equal(request.op, "command");
+    assert.deepEqual(request.args, root);
+    beforeReply?.();
+    send({ type: "result", id: request.id, ok: true, data });
+    assert.deepEqual(JSON.parse((await response).content[0].text), data);
+    return request.id;
+  }
+
+  // Block immediately even if the asynchronous notification follows the reply.
+  const operation = await invoke(waiting);
+  assert.equal((await status()).rootState, "pending");
+  notify("pending");
+  send({ type: "root_status", id: operation, state: "granted" });
+  notify("invalid");
+  await sync();
+  assert.equal((await status()).rootState, "pending");
+  assert.equal((await call("screenshot")).isError, true);
+  assert.equal((await call("text", { text: "test" })).isError, true);
+  assert.equal((await call("command", { argv: ["id"] })).isError, true);
+  assert.equal((await call("command", root)).isError, true);
+  notify("granted");
+  await sync(); // No automatic replay on approval.
+  assert.equal((await status()).rootState, "granted");
+  await invoke({ executed: true, output: "0" });
+  notify("off");
+  await sync();
+  assert.equal((await status()).rootState, "off");
+  await invoke(waiting, () => { notify("pending"); notify("denied"); });
+  assert.equal((await status()).rootState, "denied");
+  assert.equal((await call("command", root)).isError, true);
+  await sync();
+});
+
+test("Root 状态仅当前控制者可见，暂停或等待验证仍可释放，旧通知不影响下一次受控", { timeout: 15_000 }, async t => {
+  const { bridge, phone } = await fixture(t, "listen", { local: true });
+  const first = bridge.client(), second = bridge.client();
+  const { send, read, hello, sync } = await phone();
+  send({ ...hello, backend: "root" });
+  assert.equal((await read()).type, "paired");
+  const request = (client, op, args) => client.request(op, args, new AbortController().signal);
+  const capabilities = ["command", "root_command", "root_status"];
+  await first.requestControl();
+  const { id } = await read();
+  send({ type: "ready", id, capabilities });
+  await sync();
+  await assert.rejects(request(first, "root_command", {}), /不支持/);
+  await assert.rejects(request(first, "root_status", { state: "granted" }), /不支持/);
+  await assert.rejects(request(first, "command", { argv: ["id"], script: "id" }));
+  const command = request(first, "command", { argv: ["id", "-u"], privilege: "root" });
+  const operation = await read();
+  send({ type: "root_status", id, state: "pending" });
+  send({ type: "result", id: operation.id, ok: true, data: { state: "awaiting_root", executed: false } });
+  await command;
+  send({ type: "paused" });
+  await sync();
+  assert.equal((await first.status()).rootState, "pending");
+  assert.equal((await second.status()).rootState, undefined);
+  await assert.rejects(second.disconnect(), /其他客户端/);
+  await first.disconnect();
+  assert.deepEqual(await read(), { type: "release", id });
+  assert.equal((await first.status()).rootState, undefined);
+  send({ type: "standby", id });
+  await sync();
+  await second.requestControl();
+  const next = await read();
+  send({ type: "ready", id: next.id, capabilities });
+  send({ type: "root_status", id, state: "granted" });
+  await sync();
+  assert.equal((await second.status()).rootState, "off");
+  send({ type: "standby", id: next.id });
+  await sync();
+  await second.requestControl();
+  const limited = await read();
+  send({ type: "ready", id: limited.id, capabilities: ["command"] });
+  send({ type: "root_status", id: limited.id, state: "granted" });
+  await sync();
+  assert.equal((await second.status()).rootState, undefined);
+  await assert.rejects(request(second, "command", { argv: ["id"], privilege: "root" }), /Root/);
 });
 
 test("共享一个连接时只有申请者可以操作或释放，旧确认和延迟结果不会跨会话生效", { timeout: 15_000 }, async t => {

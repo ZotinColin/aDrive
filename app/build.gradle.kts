@@ -12,8 +12,8 @@ android {
         applicationId = "io.github.wlyzqm.adrive"
         minSdk = 30
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.2.0"
+        versionCode = 7
+        versionName = "0.3.0"
     }
     sourceSets.getByName("main").assets.srcDir("../docs/credits")
     buildFeatures {

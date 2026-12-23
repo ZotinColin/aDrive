@@ -1,13 +1,13 @@
 # aDrive
 
-授权 Agent 操作 Android 手机。支持截图、读取控件、点击、滑动、输入和打开应用。手机端采用 [Miuix](https://github.com/miuix-kotlin-multiplatform/miuix)，可选无障碍、Shizuku 或 Root。
+授权 Agent 操作 Android 手机。支持截图、读取控件、点击、滑动、输入和打开应用。可按需开启[设备诊断与应用管理](docs/commands.md)。手机端采用 [Miuix](https://github.com/miuix-kotlin-multiplatform/miuix)，可选无障碍、Shizuku 或 Root。
 
 ## 下载安装
 
-从 [GitHub Releases](https://github.com/wlyzqm/aDrive/releases/latest) 下载配套的两个文件。升级到 0.2.0 时请同时更新两端。
+从 [GitHub Releases](https://github.com/wlyzqm/aDrive/releases/latest) 下载配套的两个文件。升级到 0.3.0 时请同时更新两端。
 
-- **手机** · Android 11 及以上，安装 `aDrive-0.2.0.apk`。
-- **电脑** · 安装 Node.js 22 的最新补丁版或更高版本，解压 `aDrive-mcp-0.2.0.zip`。包含 Bridge、MCP 和运行依赖。
+- **手机** · Android 11 及以上，安装 `aDrive-0.3.0.apk`。
+- **电脑** · 安装 Node.js 22 的最新补丁版或更高版本，解压 `aDrive-mcp-0.3.0.zip`。包含 Bridge、MCP 和运行依赖。
 
 ## 快速连接
 

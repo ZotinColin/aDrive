@@ -19,6 +19,13 @@ const hello = z.object({
   backend: z.enum(["accessibility", "shizuku", "root"]),
 });
 const capabilities = z.array(z.string().max(32)).max(32);
+const rootStatus = z.enum(["off", "pending", "granted", "denied"]);
+const screenOps = new Set(["screenshot", "inspect", "tap", "swipe", "key", "text", "launch"]);
+// Both MCP and local IPC accept token arrays only. Android validates the full command catalog.
+export const commandArgs = z.strictObject({
+  argv: z.array(z.string().min(1).max(255).regex(/^[a-zA-Z0-9_./:-]+$/)).min(1).max(12),
+  privilege: z.enum(["shell", "root"]).default("shell"),
+});
 const result = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), data: z.record(z.string(), z.unknown()), image: z.string().optional() }),
   z.object({ ok: z.literal(false), error: z.string() }),
@@ -41,7 +48,14 @@ interface Control {
   state: "awaiting_confirmation" | "ready" | "paused" | "releasing";
   timer?: NodeJS.Timeout;
   capabilities?: string[];
-  pending?: { id: string; discarded?: boolean; resolve: (value: Result) => void; reject: (err: Error) => void };
+  rootState?: z.infer<typeof rootStatus>;
+  pending?: {
+    id: string;
+    rootRequest: boolean;
+    discarded?: boolean;
+    resolve: (value: Result) => void;
+    reject: (err: Error) => void;
+  };
 }
 
 interface Session {
@@ -189,9 +203,21 @@ export class Bridge {
       cancelOperation(control, "手机已结束受控");
       session.control = undefined;
     } else if (msg.type === "ready" && msg.id === control.id && control.state === "awaiting_confirmation") {
-      control.capabilities = capabilities.parse(msg.capabilities);
+      const offered = capabilities.parse(msg.capabilities);
+      const command = (session.backend === "shizuku" || session.backend === "root") && offered.includes("command");
+      const root = command && session.backend === "root" && offered.includes("root_command");
+      control.capabilities = offered.filter(op => screenOps.has(op) ||
+        (op === "command" && command) || (op === "root_command" && root));
+      if (root) control.rootState = "off";
       control.state = "ready";
       this.arm(session, control, this.limits.idle);
+    } else if (msg.type === "root_status" && msg.id === control.id && control.rootState !== undefined &&
+        (control.state === "ready" || control.state === "paused")) {
+      const update = rootStatus.safeParse(msg.state);
+      if (!update.success) return;
+      control.rootState = update.data;
+      // A phone decision can arrive before the initiating operation's reply.
+      if (control.pending) control.pending.rootRequest = false;
     } else if (msg.type === "paused" && control.state === "ready") {
       control.state = "paused";
       // Do not dispatch another request after resume until the old operation returns.
@@ -201,7 +227,13 @@ export class Bridge {
       this.arm(session, control, this.limits.idle);
     } else if (msg.type === "result" && control.pending && msg.id === control.pending.id) {
       if (control.pending.discarded) control.pending.reject(new Error("操作期间手机已暂停，请恢复后核对结果。"));
-      else control.pending.resolve(result.parse(msg));
+      else {
+        const reply = result.parse(msg);
+        if (control.pending.rootRequest && reply.ok && reply.data.state === "awaiting_root" && reply.data.executed === false) {
+          control.rootState = "pending";
+        }
+        control.pending.resolve(reply);
+      }
       control.pending = undefined;
     }
   }
@@ -235,7 +267,8 @@ export class Bridge {
     const other = control && owner && control.owner !== owner;
     const state = !this.session ? "disconnected" : other ? "busy" : control?.state ?? "standby";
     const capabilities = state === "ready" || state === "paused" ? control?.capabilities : undefined;
-    return { ...this.endpoint, state, device, backend, capabilities };
+    const rootState = capabilities && control?.owner === owner ? control?.rootState : undefined;
+    return { ...this.endpoint, state, device, backend, capabilities, rootState };
   }
 
   client(): BridgeClient {
@@ -295,8 +328,20 @@ export class Bridge {
     if (control.owner !== owner) throw new Error("手机正在由其他客户端操控。");
     if (control.state === "paused") throw new Error("手机已暂停受控模式，请等待用户在手机上恢复。");
     if (control.state !== "ready") throw new Error("请等待手机授权，只有 ready 状态可以操作。");
-    if (!control.capabilities?.includes(op)) throw new Error("当前授权模式不支持此操作。");
+    if (control.rootState === "pending") throw new Error("正在等待手机验证 Root，请查看 adrive_status 或释放控制权。");
+    // root_command advertises the ability to request verification, never a callable operation.
+    if (op === "root_command" || !control.capabilities?.includes(op)) throw new Error("当前授权模式不支持此操作。");
     if (control.pending) throw new Error("请等待上一次操作完成。");
+    let rootRequest = false;
+    if (op === "command") {
+      const parsed = commandArgs.parse(args);
+      if (parsed.privilege === "root") {
+        if (control.rootState === undefined) throw new Error("当前模式未开放 Root 命令。");
+        if (control.rootState === "denied") throw new Error("手机已拒绝 Root，请勿重复申请。");
+        rootRequest = true;
+      }
+      args = parsed;
+    }
     signal.throwIfAborted();
     this.arm(session, control, this.limits.idle);
     const id = randomUUID();
@@ -307,7 +352,7 @@ export class Bridge {
     signal.addEventListener("abort", abort, { once: true });
     try {
       return await new Promise<Result>((resolve, reject) => {
-        control.pending = { id, resolve, reject };
+        control.pending = { id, rootRequest, resolve, reject };
         send(session.socket, { type: "request", id, op, args });
       });
     } finally {

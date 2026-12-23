@@ -35,7 +35,8 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 @Composable
 internal fun StartPanel(
-    modifier: Modifier, last: SavedPair?, session: SessionState, busy: Boolean, onToggle: () -> Unit
+    modifier: Modifier, last: SavedPair?, session: SessionState, busy: Boolean,
+    onRevokeRoot: () -> Unit, onToggle: () -> Unit
 ) {
     val idle = session.phase == Phase.IDLE
     val waiting = session.phase == Phase.DIALING || session.phase == Phase.LISTENING
@@ -102,6 +103,13 @@ internal fun StartPanel(
             else -> ""
         }
         if (hint.isNotEmpty()) Text(hint, color = colors.onBackgroundVariant, fontSize = 14.sp, textAlign = TextAlign.Center)
+        if (session.rootState == "granted") {
+            Card(Modifier.fillMaxWidth()) {
+                BasicComponent(title = "本次 Root 高级命令已开启", rightActions = {
+                    TextButton("收回", onRevokeRoot, colors = stopColors())
+                })
+            }
+        }
     }
 }
 
@@ -132,6 +140,11 @@ internal fun Approval(session: SessionState, onCancel: () -> Unit, onApprove: (B
         Hint("${session.peer}  ·  ${names[modes.indexOf(session.backend)]}\nTLS  ${session.fingerprint}")
         Spacer(Modifier.height(14.dp))
         Text("对方可以读取屏幕、截图、打开应用、点击和输入文字。", lineHeight = 24.sp)
+        if (session.commands) {
+            Spacer(Modifier.height(8.dp))
+            Text("已允许指定的设备诊断和应用管理命令。", lineHeight = 24.sp)
+            if (session.backend == "root") Hint("即使信任此 Agent，高级 Root 命令仍需在手机上验证身份。")
+        }
         if (session.rememberCode) {
             SuperSwitch(checked = trust, onCheckedChange = { trust = it }, title = "信任此 Agent",
                 summary = "共用此 Bridge 的 Agent 申请操控时均可免确认")

@@ -201,6 +201,11 @@ internal class PhoneLink(
             if (current()) send(transport, JSONObject().put("type", "paused"))
         }
 
+        fun reportRoot(state: String) = synchronized(writeLock) {
+            if (current()) send(transport, JSONObject().put("type", "root_status").put("id", id)
+                .put("state", state))
+        }
+
         fun resume(handler: (String, JSONObject) -> JSONObject) = synchronized(writeLock) {
             if (current() && paused) {
                 execute = handler
