@@ -56,7 +56,7 @@ def main():
     OUTPUT.mkdir(exist_ok=True)
     adb("logcat", "-b", "crash", "-c")
     adb("shell", "am", "start", "-W", "-n", f"{APP}/.MainActivity")
-    agent = screen("扫码配对", "粘贴配对码", "开始")
+    agent = screen("向 Agent 获取配对码", "扫码配对", "粘贴配对码", "开始")
     capture("1-agent")
     tap(agent["开始"])
     start = screen("添加连接")

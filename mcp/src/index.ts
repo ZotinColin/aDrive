@@ -38,7 +38,8 @@ async function spawnBridge(dir: string, config: Config) {
   if (config.advertise) args.push("--advertise", config.advertise);
   // Wait for actual bind success. No terminal window, inherited stdio, or pid polling.
   const child = spawn(process.execPath, args, {
-    windowsHide: true, detached: process.platform !== "win32", stdio: ["ignore", "ignore", "ignore", "ipc"],
+    // Detach on Windows too, so the launcher exiting does not terminate its job.
+    windowsHide: true, detached: true, stdio: ["ignore", "ignore", "ignore", "ipc"],
   });
   try {
     await new Promise<void>((ok, fail) => {

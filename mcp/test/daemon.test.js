@@ -63,6 +63,7 @@ test("two stdio agents share one Bridge and receive short-lived QR and text invi
   const [pin, token] = cli("--pairing").split(".");
   pid = JSON.parse(cli("start", "--listen", host, "--port", String(port), "--name", name)).pid;
   assert.ok(Number.isSafeInteger(pid) && pid > 0);
+  assert.equal(JSON.parse(cli("status")).pid, pid, "Bridge must survive launcher exit");
   const call = async (client, tool, params = {}) =>
     (await client.callTool({ name: "adrive_" + tool, arguments: params })).content;
   const status = async client => JSON.parse((await call(client, "status"))[0].text);

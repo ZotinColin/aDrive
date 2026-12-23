@@ -156,10 +156,11 @@ test("主动连接，校验身份、手机确认、截图、暂停与恢复、�
   send({ type: "ping" });
   assert.equal((await read()).type, "pong");
   assert.equal((await status()).state, "paused");
-  send({ type: "result", id: click.id, ok: false, error: "frame 已过期" });
+  send({ type: "result", id: click.id, ok: true, data: { frame: "discarded" }, image });
   const response = await tap;
   assert.equal(response.isError, true);
-  assert.equal(response.content[0].text, "frame 已过期");
+  assert.match(response.content[0].text, /已暂停/);
+  assert.ok(!response.content.some(block => block.type === "image"));
   assert.equal((await call("screenshot")).isError, true);
   assert.equal((await call("key", { key: "home" })).isError, true);
   send({ type: "resumed" });
@@ -167,6 +168,10 @@ test("主动连接，校验身份、手机确认、截图、暂停与恢复、�
   assert.equal((await read()).type, "pong");
   assert.equal((await status()).state, "ready");
 
+  const stale = call("tap", tapArgs);
+  const resumed = await read();
+  send({ type: "result", id: resumed.id, ok: false, error: "frame 已过期" });
+  assert.equal((await stale).content[0].text, "frame 已过期");
   const input = call("text", { text: "手机\n中文" });
   assert.deepEqual((await read()).args, { text: "手机\n中文" });
   socket.destroy();
