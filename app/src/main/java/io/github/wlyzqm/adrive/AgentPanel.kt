@@ -25,17 +25,16 @@ internal val SavedPair.label: String
 
 internal val SavedPair.endpoint: String
     get() = when {
-        passive -> "手机监听 · $port"
+        passive -> "端口 $port"
         host.isBlank() -> "未设置地址"
         ':' in host -> "[$host]:$port"
         else -> "$host:$port"
     }
 
-internal val SavedPair.configured: Boolean
-    get() = port in 1..65535 && (passive || host.isNotBlank() && '/' !in host && host.none(Char::isWhitespace))
-
 // Keep edits across tabs without putting a credential into saved instance state.
-internal class ConnectionDraft(val pair: SavedPair) {
+internal class ConnectionDraft(val offer: PairingOffer) {
+    val pair = offer.pair
+    val expanded = mutableStateOf(!pair.configured)
     val name = mutableStateOf(pair.name)
     val passive = mutableStateOf(pair.passive)
     val host = mutableStateOf(pair.host)
@@ -46,8 +45,8 @@ internal class ConnectionDraft(val pair: SavedPair) {
 @Composable
 internal fun AgentPanel(
     pairs: List<SavedPair>, draft: ConnectionDraft?, session: SessionState, busy: Boolean,
-    onEdit: (SavedPair?) -> Unit, onSave: (SavedPair, Boolean, Boolean) -> Unit,
-    onConnect: (SavedPair) -> Unit, onRevoke: (String) -> Unit, onForget: (String) -> Unit,
+    onEdit: (ConnectionDraft?) -> Unit, onSave: (SavedPair, Boolean) -> Unit,
+    onConnect: (SavedPair, Boolean, Long) -> Unit, onRevoke: (String) -> Unit, onForget: (String) -> Unit,
     onCommand: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -56,12 +55,12 @@ internal fun AgentPanel(
     val enabled = !busy && idle
     fun message(text: String) = Toast.makeText(context, text, Toast.LENGTH_SHORT).show()
     fun importCode(value: String) {
-        val code = value.filterNot(Char::isWhitespace)
-        if (!Pairing.valid(code)) {
-            message("未识别到 aDrive 配对码")
-            return
+        val offer = pairingOffer(value, pairs)
+        when {
+            offer == null -> message("未识别到 aDrive 配对码")
+            offer.expired() -> message("配对码已过期，请重新获取")
+            else -> onEdit(ConnectionDraft(offer))
         }
-        onEdit(pairs.find { it.code == code } ?: SavedPair(code))
     }
     val scanner = rememberLauncherForActivityResult(ScanContract()) { result ->
         result.contents?.let(::importCode)
@@ -84,6 +83,11 @@ internal fun AgentPanel(
         } else {
             Section("新建连接")
             Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(16.dp)) {
+                if (pairs.isEmpty()) {
+                    Text("向 Agent 获取配对码")
+                    Hint("也可在主机终端运行 adrive pair")
+                    Spacer(Modifier.height(18.dp))
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     TextButton("扫码配对", onClick = {
                         scanner.launch(ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
@@ -95,7 +99,6 @@ internal fun AgentPanel(
                         importCode(text?.toString().orEmpty())
                     }, modifier = Modifier.weight(1f), enabled = enabled)
                 }
-                if (pairs.isEmpty()) Hint("在主机运行 node mcp/dist/index.js --qr")
             }
         }
         if (pairs.isNotEmpty()) {
@@ -103,10 +106,11 @@ internal fun AgentPanel(
             Card(Modifier.fillMaxWidth()) {
                 pairs.forEach { pair ->
                     val badge = if (pair.trusted) "  ·  自动受控" else ""
-                    BasicComponent(title = pair.label, summary = pair.endpoint + badge,
-                        onClick = if (enabled) ({ onEdit(pair) }) else null, rightActions = {
+                    val direction = if (pair.passive) "被动连接" else "主动连接"
+                    BasicComponent(title = pair.label, summary = "$direction · ${pair.endpoint}$badge",
+                        onClick = if (enabled) ({ onEdit(ConnectionDraft(PairingOffer(pair))) }) else null, rightActions = {
                             if (idle) {
-                                TextButton(if (pair.passive) "监听" else "连接", { onConnect(pair) }, enabled = enabled)
+                                TextButton("连接", { onConnect(pair, true, 0L) }, enabled = enabled)
                             }
                         })
                 }
@@ -117,7 +121,9 @@ internal fun AgentPanel(
     }
 
     val edit = draft.pair
-    val record = pairs.find { it.code == edit.code }
+    val ticket = draft.offer.oneTime
+    val record = pairs.find { !ticket && it.code == edit.code }
+    var expanded by draft.expanded
     var name by draft.name
     var passive by draft.passive
     var host by draft.host
@@ -126,18 +132,25 @@ internal fun AgentPanel(
     var confirmDelete by remember(edit.code) { mutableStateOf(false) }
 
     fun submit(connect: Boolean) {
+        if (draft.offer.expired()) {
+            message("配对码已过期，请重新获取")
+            return
+        }
         val number = port.toIntOrNull()
         if (number == null || number !in 1..65535) {
+            expanded = true
             message("端口范围为 1–65535")
             return
         }
         val pair = (record ?: edit).copy(name = name.trim(), host = host.trim().removeSurrounding("[", "]"),
             port = number, passive = passive)
         if (!pair.configured) {
-            message("请填写 MCP 的 IP 地址或主机名")
+            expanded = true
+            message("请填写 Bridge 的 IP 地址或主机名")
             return
         }
-        if (connect && pair == record) onConnect(pair) else onSave(pair, keep, connect)
+        if (ticket || !keep || (connect && pair == record)) onConnect(pair, keep, draft.offer.expiresAt)
+        else onSave(pair, connect)
     }
 
     Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
@@ -149,25 +162,30 @@ internal fun AgentPanel(
     Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(14.dp)) {
         TextField(name, { name = it.take(36) }, Modifier.fillMaxWidth(), label = "连接名称",
             singleLine = true, enabled = enabled)
-        Spacer(Modifier.height(14.dp))
-        TabRowWithContour(listOf("手机主动连接", "手机等待连接"), if (passive) 1 else 0,
-            minWidth = 110.dp, height = 46.dp) { passive = it == 1 }
-        Spacer(Modifier.height(14.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            if (!passive) {
-                TextField(host, { host = it.take(253) }, Modifier.weight(1f), label = "MCP 地址",
-                    singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+        val summary = if (passive) "被动连接 · 端口 $port" else "主动连接 · $host:$port"
+        BasicComponent(title = "高级设置", summary = if (expanded) null else summary,
+            insideMargin = PaddingValues(horizontal = 4.dp, vertical = 12.dp),
+            rightActions = { Text(if (expanded) "收起" else "展开") }, onClick = { expanded = !expanded })
+        if (expanded) {
+            TabRowWithContour(listOf("主动连接", "被动连接"), if (passive) 1 else 0,
+                minWidth = 100.dp, height = 46.dp) { passive = it == 1 }
+            Spacer(Modifier.height(14.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (!passive) {
+                    TextField(host, { host = it.take(253) }, Modifier.weight(1f), label = "Bridge 地址",
+                        singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+                }
+                TextField(port, { port = it.filter(Char::isDigit).take(5) },
+                    if (passive) Modifier.fillMaxWidth() else Modifier.width(105.dp), label = "端口",
+                    singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
             }
-            TextField(port, { port = it.filter(Char::isDigit).take(5) },
-                if (passive) Modifier.fillMaxWidth() else Modifier.width(105.dp), label = "端口",
-                singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+            if (passive) LocalAddresses()
         }
-        if (passive) LocalAddresses()
     }
     Section("配对")
     Card(Modifier.fillMaxWidth()) {
         BasicComponent(title = "TLS 指纹", summary = Pairing(edit.code).fingerprint, rightActions = {
-            TextButton("复制配对码", {
+            if (!ticket) TextButton("复制配对码", {
                 val clip = ClipData.newPlainText("aDrive", edit.code)
                 clip.description.extras = PersistableBundle().apply {
                     putBoolean("android.content.extra.IS_SENSITIVE", true)
@@ -178,14 +196,14 @@ internal fun AgentPanel(
         })
         when {
             record == null -> SuperSwitch(checked = keep, onCheckedChange = { keep = it }, title = "保存此连接")
-            record.trusted -> BasicComponent(title = "取消自动受控", summary = "下次连接需要手机确认",
+            record.trusted -> BasicComponent(title = "取消自动受控", summary = "下次申请操控需要手机确认",
                 enabled = enabled, onClick = { onRevoke(edit.code) })
-            else -> BasicComponent(title = "自动受控", summary = "未开启，可在连接时确认信任")
+            else -> BasicComponent(title = "自动受控", summary = "未开启，可在 Agent 申请操控时信任")
         }
     }
     Spacer(Modifier.height(20.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        if (keep) TextButton("仅保存", { submit(false) }, Modifier.weight(1f), enabled = enabled)
+        if (keep && !ticket) TextButton("仅保存", { submit(false) }, Modifier.weight(1f), enabled = enabled)
         TextButton(if (keep) "保存并连接" else "临时连接", { submit(true) },
             Modifier.weight(1f), enabled = enabled, colors = ButtonDefaults.textButtonColorsPrimary())
     }

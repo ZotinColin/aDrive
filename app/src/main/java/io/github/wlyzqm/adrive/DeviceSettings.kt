@@ -55,13 +55,14 @@ internal fun DeviceSettings(
         Prompt("切换到 ${names[next]}？", "切换", { pending = null }, {
             if (editable) onMode(next)
             pending = null
-        }) { Text("所有连接都会使用新的操控方式，已信任的 Agent 仍会自动受控。") }
+        }) { Text("所有连接都会使用新的操控方式，已信任的 Agent 申请操控时仍免确认。") }
     }
     Section("权限与提醒")
     Card(Modifier.fillMaxWidth()) {
         SuperSwitch(checked = overlay, onCheckedChange = onOverlay, title = "悬浮控制条",
             summary = "暂停、继续或断开连接", enabled = editable)
-        SuperArrow(title = "常驻通知", rightText = if (notifications) "已开启" else "未开启", onClick = {
+        SuperArrow(title = "常驻通知", summary = "接收操控申请，随时暂停或断开",
+            rightText = if (notifications) "已开启" else "未开启", onClick = {
             if (!notifications && Build.VERSION.SDK_INT >= 33) launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
             else onSettings(Settings.ACTION_APP_NOTIFICATION_SETTINGS, false)
         })

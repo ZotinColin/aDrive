@@ -1,5 +1,10 @@
 package io.github.wlyzqm.adrive
 
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -12,6 +17,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -32,18 +38,27 @@ internal fun StartPanel(
     modifier: Modifier, last: SavedPair?, session: SessionState, busy: Boolean, onToggle: () -> Unit
 ) {
     val idle = session.phase == Phase.IDLE
+    val waiting = session.phase == Phase.DIALING || session.phase == Phase.LISTENING
     val colors = MiuixTheme.colorScheme
     val accent = when (session.phase) {
+        Phase.IDLE -> Color(0xFF767D87)
+        Phase.STANDBY -> Color(0xFF139866)
         Phase.ACTIVE -> Color(0xFFE34B47)
         Phase.PAUSED -> Color(0xFFC4770B)
         else -> colors.primary
     }
+    // Only animate the halo while this tab is visible and still waiting for the peer.
+    val pulse = if (waiting) {
+        rememberInfiniteTransition(label = "等待连接").animateFloat(
+            initialValue = 0f, targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(1250), RepeatMode.Reverse),
+            label = "连接呼吸"
+        )
+    } else null
     val action = when {
-        session.phase == Phase.LISTENING -> "停止监听"
-        session.phase == Phase.DIALING -> "取消连接"
+        waiting -> "停止等待"
         !idle -> "断开连接"
         last == null -> "添加连接"
-        last.passive -> "开始监听"
         else -> "连接"
     }
     Column(modifier.verticalScroll(rememberScrollState()).padding(24.dp),
@@ -59,7 +74,10 @@ internal fun StartPanel(
                 color = colors.onBackgroundVariant, fontSize = 16.sp, textAlign = TextAlign.Center)
             Spacer(Modifier.height(44.dp))
         }
-        Box(Modifier.size(216.dp).background(accent.copy(alpha = 0.07f), CircleShape), contentAlignment = Alignment.Center) {
+        Box(Modifier.size(216.dp).drawBehind {
+            val amount = pulse?.value ?: 0f
+            drawCircle(accent.copy(alpha = 0.07f + amount * 0.09f), size.minDimension * (0.5f - amount * 0.044f))
+        }, contentAlignment = Alignment.Center) {
             Box(Modifier.size(192.dp).background(accent.copy(alpha = 0.12f), CircleShape), contentAlignment = Alignment.Center) {
                 Column(Modifier.size(168.dp).clip(CircleShape).background(accent)
                     .clickable(enabled = !idle || !busy, role = Role.Button, onClick = onToggle),
@@ -77,8 +95,13 @@ internal fun StartPanel(
             }
         }
         Spacer(Modifier.height(34.dp))
-        if (idle && last?.trusted == true) Text("已信任 · 连接后自动受控", color = colors.onBackgroundVariant, fontSize = 14.sp)
-        if (idle && session.message.isNotBlank()) Hint(session.message)
+        val hint = when {
+            session.message.isNotBlank() -> session.message
+            idle && last?.trusted == true -> "已信任 · 申请操控时免确认"
+            session.phase == Phase.STANDBY -> if (session.trusted) "已信任 · 申请操控时免确认" else "等待 Agent 申请操控"
+            else -> ""
+        }
+        if (hint.isNotEmpty()) Text(hint, color = colors.onBackgroundVariant, fontSize = 14.sp, textAlign = TextAlign.Center)
     }
 }
 
@@ -104,14 +127,14 @@ internal fun Prompt(title: String, confirm: String, onCancel: () -> Unit, onConf
 @Composable
 internal fun Approval(session: SessionState, onCancel: () -> Unit, onApprove: (Boolean) -> Unit) {
     var trust by rememberSaveable(session.id) { mutableStateOf(false) }
-    Prompt("允许受控？", "启动受控", onCancel, { onApprove(trust) }) {
+    Prompt("允许 Agent 操控手机？", "允许操控", onCancel, { onApprove(trust) }) {
         Text(session.agent, fontWeight = FontWeight.Medium)
         Hint("${session.peer}  ·  ${names[modes.indexOf(session.backend)]}\nTLS  ${session.fingerprint}")
         Spacer(Modifier.height(14.dp))
         Text("对方可以读取屏幕、截图、打开应用、点击和输入文字。", lineHeight = 24.sp)
         if (session.rememberCode) {
             SuperSwitch(checked = trust, onCheckedChange = { trust = it }, title = "信任此 Agent",
-                summary = "下次连接自动进入受控模式")
+                summary = "共用此 Bridge 的 Agent 申请操控时均可免确认")
         }
     }
 }

@@ -9,6 +9,25 @@ permissions:
   contents: read
 
 jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mcp/package-lock.json
+      - name: Check local Bridge IPC and in-chat QR on Windows
+        working-directory: mcp
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          node --test test/daemon.test.js
+
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -66,9 +85,10 @@ jobs:
           mkdir -p dist "$pack/mcp"
           cp app/build/outputs/apk/release/app-release-unsigned.apk dist/aDrive-unsigned.apk
           "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c 4 dist/aDrive-unsigned.apk
-          cp -R README.md LICENSE docs "$pack/"
+          cp -R README.md LICENSE docs adrive adrive.cmd "$pack/"
           cp -R mcp/{dist,package.json,package-lock.json} "$pack/mcp/"
           (cd "$pack/mcp" && npm ci --omit=dev --ignore-scripts && node dist/index.js --help)
+          (cd "$pack" && ./adrive --help)
           (cd "$RUNNER_TEMP/pack" && zip -qr "$GITHUB_WORKSPACE/dist/aDrive-mcp-$version.zip" aDrive)
           cd dist
           sha256sum *.apk *.zip | tee SHA256SUMS

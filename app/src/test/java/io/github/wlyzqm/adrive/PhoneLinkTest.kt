@@ -1,7 +1,7 @@
 package io.github.wlyzqm.adrive
 
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -18,7 +18,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.EOFException
 import java.io.File
-import java.io.IOException
+import java.net.ProtocolException
 import java.net.ServerSocket
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLHandshakeException
@@ -47,18 +47,41 @@ class PhoneLinkTest {
         assertThrows(IOException::class.java) { readPacket(oversized) }
     }
 
+    @Test fun expiredInvitationStopsBeforeWaitingForAConnection() {
+        val code = "A".repeat(22) + "." + "A".repeat(22)
+        val link = PhoneLink(null, 0, Pairing(code), "accessibility", "测试机", 1L)
+        assertThrows(ProtocolException::class.java) {
+            runBlocking { link.run({ _, _ -> error("过期凭据不能连接") }, {}, {}, {}) }
+        }
+    }
+
+    @Test fun closingWhileWaitingStopsRetries() = runBlocking<Unit> {
+        val code = "A".repeat(22) + "." + "A".repeat(22)
+        val port = ServerSocket(0).use { it.localPort }
+        val link = PhoneLink("127.0.0.1", port, Pairing(code), "accessibility", "测试机")
+        val retry = CompletableDeferred<Unit>()
+        val phone = launch {
+            link.run({ _, _ -> error("不应连接") }, {}, {}, { retry.complete(Unit) })
+        }
+        try {
+            withTimeout(3_000) { retry.await() }
+        } finally {
+            link.close()
+        }
+        withTimeout(2_000) { phone.join() }
+    }
+
     @Test fun phoneInitiatesTcp() = session(phoneDials = true)
 
-    @Test fun mcpInitiatesTcp() = session(phoneDials = false)
+    @Test fun bridgeInitiatesTcp() = session(phoneDials = false)
 
-    // Only these two tests require Node and a built CLI. Each uses a disposable MCP identity.
+    // Both directions use a disposable real Bridge, with mocked phone actions.
     private fun session(phoneDials: Boolean) = runBlocking<Unit> {
         val cli = listOf(File("../mcp/dist/index.js"), File("mcp/dist/index.js")).firstOrNull { it.isFile }
         assumeTrue("跨端测试需先在 mcp 目录执行 npm ci 和 npm run build", cli != null)
         fun node(vararg args: String) = ProcessBuilder(
-            "node", cli!!.absolutePath, "--state-dir", state.root.absolutePath, *args
+            "node", cli!!.absolutePath, *args, "--state-dir", state.root.absolutePath
         ).redirectError(ProcessBuilder.Redirect.INHERIT).start().also { process ->
-            // A stalled stdio read cannot be interrupted by coroutine cancellation.
             thread(isDaemon = true, name = "MCP test timeout") {
                 if (!process.waitFor(25, TimeUnit.SECONDS)) process.destroyForcibly()
             }
@@ -69,67 +92,94 @@ class PhoneLinkTest {
         val code = pairingProcess.inputStream.bufferedReader().use { it.readLine() } ?: error("未输出配对码")
         val host = "127.0.0.1"
         val port = ServerSocket(0).use { it.localPort }
-        val link = PhoneLink(if (phoneDials) host else null, port, Pairing(code), "accessibility", "测试机")
-        val paired = CompletableDeferred<String>()
-        val disconnected = CompletableDeferred<Unit>()
-        val phone = launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
-            try {
-                link.run({ paired.complete(it) }, { disconnected.complete(Unit) })
-            } catch (e: IOException) {
-                if (!disconnected.isCompleted) throw e
-            }
-        }
-        val server = node(if (phoneDials) "--listen" else "--connect", host, "--port", port.toString())
+        fun startBridge() = node("direct", if (phoneDials) "--listen" else "--connect", host, "--port", port.toString())
+        var server = startBridge()
         try {
-            if (!phoneDials) phone.start()
             val mcp = Mcp(server)
             if (phoneDials) {
                 val wrongPin = (if (code.startsWith('A')) "B" else "A") + code.drop(1)
                 val wrong = PhoneLink(host, port, Pairing(wrongPin), "accessibility", "测试机")
                 try {
-                    wrong.run({ error("接受了错误的证书指纹") }, {})
+                    wrong.run({ _, _ -> error("接受了错误的证书指纹") }, {}, {}, { error("证书不匹配不应自动重试") })
                     error("没有拒绝错误的证书指纹")
                 } catch (_: SSLHandshakeException) {
                     assertEquals("disconnected", mcp.status().getString("state"))
                 }
-                phone.start()
             }
-            assertEquals(host, withTimeout(10_000) { paired.await() })
-            assertEquals("awaiting_confirmation", mcp.status().getString("state"))
-            val tap = JSONObject().put("x", 123).put("y", 456)
-            assertTrue(mcp.call("tap", tap).getBoolean("isError"))
+            val invitation = if (phoneDials) mcp.call("pairing", JSONObject().put("format", "text")).data() else null
+            val link = PhoneLink(if (phoneDials) host else null, port,
+                Pairing(invitation?.getString("code") ?: code), "accessibility", "测试机",
+                invitation?.getLong("expiresAt") ?: 0L)
+            try {
+                val online = Channel<String>(Channel.UNLIMITED)
+                val offers = Channel<PhoneLink.Control>(Channel.UNLIMITED)
+                val releases = Channel<PhoneLink.Control>(Channel.UNLIMITED)
+                val retry = CompletableDeferred<Unit>()
+                val phone = launch(Dispatchers.IO) {
+                    link.run({ peer, permanent ->
+                        assertEquals(host, peer)
+                        online.send(permanent)
+                    }, { offers.send(it) }, { releases.send(it) }, { retry.complete(Unit) })
+                }
+                assertTrue(withTimeout(10_000) { online.receive() } == code)
+                assertEquals("standby", mcp.status().getString("state"))
+                val tap = JSONObject().put("x", 123).put("y", 456)
+                assertTrue(mcp.call("tap", tap).getBoolean("isError"))
 
-            link.approve(listOf("tap")) { op, args ->
-                JSONObject().put("data", args.put("op", op))
-            }
-            withTimeout(3_000) {
-                while (mcp.status().getString("state") != "ready") delay(20)
-            }
-            assertEquals("测试机", mcp.status().getString("device"))
-            val result = mcp.call("tap", tap)
-            assertFalse(result.optBoolean("isError"))
-            val data = result.data()
-            assertEquals("tap", data.getString("op"))
-            assertEquals(123, data.getInt("x"))
-            assertEquals(456, data.getInt("y"))
+                suspend fun offer(): PhoneLink.Control {
+                    assertEquals("awaiting_confirmation", mcp.call("request_control").data().getString("state"))
+                    return withTimeout(3_000) { offers.receive() }
+                }
 
-            link.blockRequests()
-            link.announcePause()
-            withTimeout(3_000) {
-                while (mcp.status().getString("state") != "paused") delay(20)
+                val rejected = offer()
+                assertTrue(mcp.call("tap", tap).getBoolean("isError"))
+                rejected.release()
+                mcp.await("standby")
+                val active = offer()
+                assertFalse(rejected.approve(listOf("tap")) { _, _ -> error("过期授权") })
+                assertTrue(active.approve(listOf("tap")) { op, args ->
+                    JSONObject().put("data", args.put("op", op))
+                })
+                mcp.await("ready")
+                assertEquals("测试机", mcp.status().getString("device"))
+                val result = mcp.call("tap", tap)
+                assertFalse(result.optBoolean("isError"))
+                val data = result.data()
+                assertEquals("tap", data.getString("op"))
+                assertEquals(123, data.getInt("x"))
+                assertEquals(456, data.getInt("y"))
+
+                active.blockRequests()
+                active.announcePause()
+                mcp.await("paused")
+                assertTrue(mcp.call("tap", tap).getBoolean("isError"))
+                active.resume { _, _ -> JSONObject().put("data", JSONObject().put("resumed", true)) }
+                mcp.await("ready")
+                assertTrue(mcp.call("tap", tap).data().getBoolean("resumed"))
+                mcp.call("disconnect")
+                assertTrue(withTimeout(3_000) { releases.receive() } === active)
+                mcp.await("standby")
+                assertTrue(mcp.call("tap", tap).getBoolean("isError"))
+
+                if (phoneDials) {
+                    val old = offer()
+                    assertTrue(old.approve(listOf("tap")) { _, _ -> error("重连后不应再执行") })
+                    mcp.await("ready")
+                    server.destroyForcibly().waitFor()
+                    withTimeout(3_000) { retry.await() }
+                    assertFalse(old.current())
+                    server = startBridge()
+                    val restarted = Mcp(server)
+                    assertTrue(withTimeout(10_000) { online.receive() } == code)
+                    restarted.await("standby")
+                    assertTrue(restarted.call("tap", tap).getBoolean("isError"))
+                }
+                link.close()
+                withTimeout(3_000) { phone.join() }
+            } finally {
+                link.close()
             }
-            assertTrue(mcp.call("tap", tap).getBoolean("isError"))
-            link.resume { _, _ -> JSONObject().put("data", JSONObject().put("resumed", true)) }
-            withTimeout(3_000) {
-                while (mcp.status().getString("state") != "ready") delay(20)
-            }
-            assertTrue(mcp.call("tap", tap).data().getBoolean("resumed"))
-            mcp.call("disconnect")
-            withTimeout(3_000) { disconnected.await() }
-            assertEquals("disconnected", mcp.status().getString("state"))
-            assertTrue(mcp.call("tap", tap).getBoolean("isError"))
         } finally {
-            link.close()
             server.destroyForcibly().waitFor()
         }
     }
@@ -162,6 +212,9 @@ class PhoneLinkTest {
         )
 
         fun status() = call("status").data()
+        suspend fun await(state: String) = withTimeout(3_000) {
+            while (status().getString("state") != state) delay(20)
+        }
     }
 }
 

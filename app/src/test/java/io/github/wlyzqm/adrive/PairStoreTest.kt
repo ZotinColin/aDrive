@@ -35,6 +35,21 @@ class PairStoreTest {
         assertFalse(approved.toString().contains(code))
     }
 
+    @Test fun invitationMergesOnlyIntoTheAuthenticatedIdentity() {
+        store.connected(first, trust = true)
+        store.save(second)
+        val accepted = store.online(second, first.code)
+        assertEquals(second.copy(code = first.code, name = first.name, trusted = true, lastConnected = true), accepted)
+        assertEquals(listOf(accepted), store.all())
+        store.revoke(first.code)
+        assertFalse(store.online(accepted, first.code).trusted)
+        store.connected(second, trust = true)
+        val newCode = first.code.dropLast(1) + "g"
+        val newIdentity = store.online(second.copy(trusted = true), newCode)
+        assertFalse(newIdentity.trusted)
+        assertEquals(listOf(newIdentity, accepted.copy(trusted = false, lastConnected = false)), store.all())
+    }
+
     @Test fun onlySuccessfulConnectionsSelectTheStartupTarget() {
         assertTrue(store.all().isEmpty())
         store.save(first.copy(trusted = true, lastConnected = true))

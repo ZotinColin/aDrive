@@ -46,6 +46,8 @@ private enum class Page(val title: String, val icon: Int) {
     SETTINGS("设置", R.drawable.nav_settings)
 }
 
+private class PendingConnection(val offer: PairingOffer, val keep: Boolean)
+
 class MainActivity : ComponentActivity() {
     private var showConnection by mutableStateOf(false)
 
@@ -74,7 +76,8 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun Drive() {
-        val session by SessionService.state.collectAsStateWithLifecycle()
+        // The approval and rejection callbacks must keep the request ID shown in the dialog.
+        val session = SessionService.state.collectAsStateWithLifecycle().value
         val idle = session.phase == Phase.IDLE
         val prefs = remember { getSharedPreferences("connection", MODE_PRIVATE) }
         val store = remember { PairStore(applicationContext) }
@@ -83,6 +86,7 @@ class MainActivity : ComponentActivity() {
         var page by rememberSaveable { mutableStateOf<Page?>(null) }
         var records by remember { mutableStateOf(emptyList<SavedPair>()) }
         var edit by remember { mutableStateOf<ConnectionDraft?>(null) }
+        var pending by remember { mutableStateOf<PendingConnection?>(null) }
         var credits by rememberSaveable { mutableStateOf(false) }
         var busy by remember { mutableStateOf(true) }
         var mode by remember { mutableIntStateOf(prefs.getInt("mode", 0).coerceIn(modes.indices)) }
@@ -90,11 +94,13 @@ class MainActivity : ComponentActivity() {
         var revision by remember { mutableIntStateOf(0) }
         var root by remember { mutableStateOf(false) }
         var checking by remember { mutableStateOf(false) }
+        var resumed by remember { mutableStateOf(false) }
         val last = records.firstOrNull { it.lastConnected }
 
         fun open(next: Page) {
             focus.clearFocus()
             credits = false
+            if (next != Page.SETTINGS) pending = null
             page = next
         }
 
@@ -104,10 +110,10 @@ class MainActivity : ComponentActivity() {
                 showConnection = false
             }
         }
-        LaunchedEffect(session.phase) {
+        LaunchedEffect(session.phase, session.id) {
             if (session.phase == Phase.PAIRED) open(Page.START)
             if (session.phase == Phase.STARTING && session.trusted) moveTaskToBack(true)
-            if (!busy && !idle && session.phase != Phase.ACTIVE) return@LaunchedEffect
+            if (!busy && !idle && session.phase != Phase.ACTIVE && session.phase != Phase.STANDBY) return@LaunchedEffect
             busy = true
             records = withContext(Dispatchers.IO) { store.all() }
             if (page == null) open(if (idle && records.none { it.lastConnected }) Page.AGENT else Page.START)
@@ -132,7 +138,8 @@ class MainActivity : ComponentActivity() {
 
         LifecycleResumeEffect(Unit) {
             revision++
-            onPauseOrDispose {}
+            resumed = true
+            onPauseOrDispose { resumed = false }
         }
         DisposableEffect(Unit) {
             val listener = Shizuku.OnRequestPermissionResultListener { _, _ -> revision++ }
@@ -173,26 +180,41 @@ class MainActivity : ComponentActivity() {
                 2 -> checkRoot {}
             }
         }
-        fun connect(pair: SavedPair, keep: Boolean) {
-            if (!idle || busy || checking) return
-            fun start() {
-                edit = null
-                open(Page.START)
-                val intent = Intent(this, SessionService::class.java).setAction(SessionService.CONNECT)
-                    .putExtra("backend", modes[mode]).putExtra("code", pair.code)
-                    .putExtra("name", pair.name).putExtra("remember", keep)
-                    .putExtra("host", pair.host).putExtra("passive", pair.passive)
-                    .putExtra("port", pair.port).putExtra("overlay", overlay && canDraw)
-                startForegroundService(intent)
+        fun start(offer: PairingOffer, keep: Boolean) {
+            val pair = offer.pair
+            if (offer.expired()) {
+                pending = null
+                message("配对码已过期，请重新获取")
+                return
             }
+            edit = null
+            open(Page.START)
+            val intent = Intent(this, SessionService::class.java).setAction(SessionService.CONNECT)
+                .putExtra("backend", modes[mode]).putExtra("code", pair.code)
+                .putExtra("expiresAt", offer.expiresAt)
+                .putExtra("name", pair.name).putExtra("remember", keep)
+                .putExtra("host", pair.host).putExtra("passive", pair.passive)
+                .putExtra("port", pair.port).putExtra("overlay", overlay && canDraw)
+            startForegroundService(intent)
+        }
+        fun connect(pair: SavedPair, keep: Boolean, expiresAt: Long) {
+            if (!idle || busy || checking) return
+            val offer = PairingOffer(pair, expiresAt)
             when {
-                !pair.configured -> { edit = ConnectionDraft(pair); open(Page.AGENT) }
-                mode == 2 -> checkRoot { start() }
-                ready -> start()
+                !pair.configured -> { edit = ConnectionDraft(offer); open(Page.AGENT) }
+                mode == 2 -> checkRoot { start(offer, keep) }
+                ready -> start(offer, keep)
                 else -> {
+                    pending = PendingConnection(offer, keep)
                     open(Page.SETTINGS)
-                    message("请先授权${names[mode]}，再返回连接")
                 }
+            }
+        }
+        LaunchedEffect(pending, ready, busy, checking, resumed) {
+            val waiting = pending ?: return@LaunchedEffect
+            if (resumed && ready && !busy && !checking && idle && page == Page.SETTINGS) {
+                pending = null
+                start(waiting.offer, waiting.keep)
             }
         }
         fun command(action: String) {
@@ -212,7 +234,7 @@ class MainActivity : ComponentActivity() {
                 StartPanel(body, last, session, busy || checking) {
                     when {
                         !idle -> command(SessionService.STOP)
-                        last != null -> connect(last, true)
+                        last != null -> connect(last, true, 0L)
                         else -> open(Page.AGENT)
                     }
                 }
@@ -221,29 +243,35 @@ class MainActivity : ComponentActivity() {
             } else key(current, current == Page.AGENT && edit != null) {
                 Column(body.verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 20.dp)) {
                     if (current == Page.AGENT) {
-                        AgentPanel(records, edit, session, busy || checking, onEdit = { edit = it?.let(::ConnectionDraft) },
-                            onSave = { pair, keep, launch ->
-                                if (!keep) connect(pair, false)
-                                else update({ store.save(pair) }) {
-                                    if (launch) connect(pair, true) else edit = null
+                        AgentPanel(records, edit, session, busy || checking, onEdit = { edit = it },
+                            onSave = { pair, launch ->
+                                update({ store.save(pair) }) {
+                                    if (launch) connect(pair, true, 0L) else edit = null
                                 }
                             },
-                            onConnect = { connect(it, true) },
-                            onRevoke = { code -> update({ store.revoke(code) }) { message("下次连接需要确认") } },
+                            onConnect = ::connect,
+                            onRevoke = { code -> update({ store.revoke(code) }) { message("下次申请操控需要确认") } },
                             onForget = { code -> update({ store.forget(code) }) { edit = null } },
                             onCommand = ::command)
                     } else {
                         PageTitle("设置")
+                        pending?.let { waiting ->
+                            Card(Modifier.fillMaxWidth()) {
+                                BasicComponent(title = waiting.offer.pair.label, summary = "授权后自动连接",
+                                    rightActions = { TextButton("取消", { pending = null }) })
+                            }
+                        }
                         DeviceSettings(mode, ready, checking, idle && !busy && !checking, records.any { it.trusted },
                             revision, overlay && canDraw, onMode = {
                                 mode = it
+                                root = false
                                 prefs.edit().putInt("mode", it).apply()
                             }, onAuthorize = ::authorize, onOverlay = {
                                 if (it && !canDraw) settings(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, true)
                                 overlay = it
                                 prefs.edit().putBoolean("overlay", it).apply()
                             }, onSettings = ::settings)
-                        AboutSection { credits = true }
+                        AboutSection { pending = null; credits = true }
                     }
                 }
             }
@@ -251,7 +279,7 @@ class MainActivity : ComponentActivity() {
                 selected = current.ordinal, onClick = { open(Page.entries[it]) }, defaultWindowInsetsPadding = false)
         }
         if (session.phase == Phase.PAIRED && !session.trusted) {
-            Approval(session, onCancel = { command(SessionService.STOP) }, onApprove = { trust ->
+            Approval(session, onCancel = { command(SessionService.REJECT) }, onApprove = { trust ->
                 startService(Intent(this, SessionService::class.java).setAction(SessionService.APPROVE)
                     .putExtra("overlay", overlay && canDraw).putExtra("trust", trust).putExtra("id", session.id))
                 moveTaskToBack(true)

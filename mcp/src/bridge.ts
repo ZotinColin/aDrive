@@ -1,9 +1,9 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { createSecureContext, TLSSocket } from "node:tls";
 import { z } from "zod";
-import type { Identity } from "./identity.js";
+import { pairingCode, type Identity } from "./identity.js";
 
 export interface Endpoint {
   mode: "listen" | "connect";
@@ -13,45 +13,69 @@ export interface Endpoint {
 
 const hello = z.object({
   type: z.literal("hello"),
-  version: z.literal(1),
+  version: z.literal(2),
   token: z.string().regex(/^[a-zA-Z0-9_-]{22}$/),
   device: z.string().min(1).max(200),
   backend: z.enum(["accessibility", "shizuku", "root"]),
 });
-const ready = z.object({
-  type: z.literal("ready"),
-  capabilities: z.array(z.string().max(32)).max(32),
-});
+const capabilities = z.array(z.string().max(32)).max(32);
 const result = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), data: z.record(z.string(), z.unknown()), image: z.string().optional() }),
   z.object({ ok: z.literal(false), error: z.string() }),
 ]);
 
-type Result = z.infer<typeof result>;
+export type Result = z.infer<typeof result>;
+
+export interface BridgeClient {
+  status(): Promise<object>;
+  invite(): Promise<{ code: string; expiresAt: number }>;
+  requestControl(): Promise<object>;
+  disconnect(): Promise<void>;
+  request(op: string, args: object, signal: AbortSignal): Promise<Result>;
+  close(): void;
+}
+
+interface Control {
+  owner: symbol;
+  id: string;
+  state: "awaiting_confirmation" | "ready" | "paused" | "releasing";
+  timer?: NodeJS.Timeout;
+  capabilities?: string[];
+  pending?: { id: string; discarded?: boolean; resolve: (value: Result) => void; reject: (err: Error) => void };
+}
+
 interface Session {
   socket: TLSSocket;
   device: string;
   backend: string;
-  capabilities?: string[];
-  paused: boolean;
-  pending?: { id: string; resolve: (value: Result) => void; reject: (err: Error) => void };
+  control?: Control;
 }
 
 function send(socket: TLSSocket, frame: object) {
   socket.write(JSON.stringify(frame) + "\n");
 }
 
-/** One locally approved device, regardless of which side initiated TCP. */
+function cancelOperation(control: Control, reason: string) {
+  control.pending?.reject(new Error(reason + "。操作可能已执行，请先核实结果。"));
+  control.pending = undefined;
+}
+
+const deadlines = { approval: 60_000, idle: 300_000, release: 5_000, operation: 30_000 };
+
+/** One phone connection, shared by independent local clients. */
 export class Bridge {
   private readonly context;
   private readonly sockets = new Set<TLSSocket>();
   private listener?: Server;
   private dialing?: Socket;
   private retry?: NodeJS.Timeout;
+  private retryMs = 1_000;
   private stopped = false;
   private session?: Session;
+  private invitation?: { token: string; expiresAt: number };
 
-  constructor(readonly endpoint: Endpoint, private readonly identity: Identity) {
+  constructor(readonly endpoint: Endpoint, private readonly identity: Identity,
+              private readonly limits = deadlines) {
     this.context = createSecureContext({ cert: identity.cert, key: identity.key, minVersion: "TLSv1.2" });
   }
 
@@ -78,8 +102,31 @@ export class Bridge {
     });
     raw.once("close", () => {
       this.dialing = undefined;
-      if (!this.stopped) this.retry = setTimeout(() => this.dial(), 3_000);
+      if (this.stopped) return;
+      this.retry = setTimeout(() => this.dial(), this.retryMs);
+      this.retryMs = Math.min(this.retryMs * 2, 8_000);
     });
+  }
+
+  private pair(socket: TLSSocket, message: unknown) {
+    const parsed = hello.safeParse(message);
+    if (!parsed.success) {
+      socket.end('{"type":"error","error":"请检查手机和 Bridge 是否均为 0.2.0 或更高版本"}\n');
+      return;
+    }
+    const { token, device, backend } = parsed.data;
+    const matches = (candidate: string) => timingSafeEqual(Buffer.from(token), Buffer.from(candidate));
+    const invitation = this.invitation;
+    const redeem = invitation && invitation.expiresAt > Date.now() && matches(invitation.token);
+    if (!redeem && !matches(this.identity.token)) {
+      socket.end('{"type":"error","error":"配对码无效或邀请已过期，请重新配对"}\n');
+      return;
+    }
+    // Consume once before replying. Only the phone redeeming the invitation needs the durable credential.
+    if (redeem) this.invitation = undefined;
+    this.retryMs = 1_000;
+    this.session = { socket, device, backend };
+    send(socket, { type: "paired", version: 2, token: redeem ? this.identity.token : undefined });
   }
 
   private accept(raw: Socket) {
@@ -97,7 +144,7 @@ export class Bridge {
     socket.once("close", () => {
       clearTimeout(deadline);
       this.sockets.delete(socket);
-      if (this.session?.socket === socket) this.disconnect();
+      if (this.session?.socket === socket) this.dropSession();
     });
 
     let partial = "";
@@ -111,29 +158,20 @@ export class Bridge {
           if (partial.length + part.length > limit) return socket.destroy();
           partial += part;
           if (i === parts.length - 1) break;
+          if (socket.writableEnded || socket.destroyed) return;
           const msg = JSON.parse(partial);
           partial = "";
           const session = this.session;
           if (!session) {
-            const { token, device, backend } = hello.parse(msg);
-            if (!timingSafeEqual(Buffer.from(token), Buffer.from(this.identity.token))) return socket.destroy();
-            this.session = { socket, device, backend, paused: false };
-            heartbeat();
-            send(socket, { type: "paired" });
+            this.pair(socket, msg);
+            if (!socket.writableEnded) heartbeat();
           } else if (session.socket !== socket) {
             return socket.destroy();
           } else if (msg.type === "ping") {
             heartbeat();
             send(socket, { type: "pong" });
-          } else if (!session.capabilities) {
-            session.capabilities = ready.parse(msg).capabilities;
-          } else if (msg.type === "paused" || msg.type === "resumed") {
-            session.paused = msg.type === "paused";
-          } else if (msg.type === "result" && session.pending && msg.id === session.pending.id) {
-            session.pending.resolve(result.parse(msg));
-            session.pending = undefined;
           } else {
-            return socket.destroy();
+            this.receive(session, msg);
           }
         }
       } catch {
@@ -142,27 +180,134 @@ export class Bridge {
     });
   }
 
-  status() {
-    const { device, backend, capabilities, paused } = this.session ?? {};
-    let state = this.session ? "awaiting_confirmation" : "disconnected";
-    if (capabilities) state = paused ? "paused" : "ready";
+  private receive(session: Session, msg: Record<string, unknown>) {
+    const control = session.control;
+    // Delayed approvals and results cannot start or affect a subsequent control session.
+    if (!control) return;
+    if (msg.type === "standby" && msg.id === control.id) {
+      clearTimeout(control.timer);
+      cancelOperation(control, "手机已结束受控");
+      session.control = undefined;
+    } else if (msg.type === "ready" && msg.id === control.id && control.state === "awaiting_confirmation") {
+      control.capabilities = capabilities.parse(msg.capabilities);
+      control.state = "ready";
+      this.arm(session, control, this.limits.idle);
+    } else if (msg.type === "paused" && control.state === "ready") {
+      control.state = "paused";
+      // Do not dispatch another request after resume until the old operation returns.
+      if (control.pending) control.pending.discarded = true;
+    } else if (msg.type === "resumed" && control.state === "paused") {
+      control.state = "ready";
+      this.arm(session, control, this.limits.idle);
+    } else if (msg.type === "result" && control.pending && msg.id === control.pending.id) {
+      if (control.pending.discarded) control.pending.reject(new Error("操作期间手机已暂停，请恢复后核对结果。"));
+      else control.pending.resolve(result.parse(msg));
+      control.pending = undefined;
+    }
+  }
+
+  private arm(session: Session, control: Control, delay: number) {
+    clearTimeout(control.timer);
+    control.timer = setTimeout(() => this.release(session, control), delay);
+  }
+
+  private release(session: Session, control: Control) {
+    if (session.control !== control || control.state === "releasing") return;
+    clearTimeout(control.timer);
+    control.state = "releasing";
+    cancelOperation(control, "控制权已释放");
+    send(session.socket, { type: "release", id: control.id });
+    // Until standby is acknowledged nobody can take over the old phone-side engine.
+    control.timer = setTimeout(() => session.socket.destroy(), this.limits.release);
+  }
+
+  private dropSession() {
+    const control = this.session?.control;
+    if (control) {
+      clearTimeout(control.timer);
+      cancelOperation(control, "手机连接已断开");
+    }
+    this.session = undefined;
+  }
+
+  status(owner?: symbol) {
+    const { device, backend, control } = this.session ?? {};
+    const other = control && owner && control.owner !== owner;
+    const state = !this.session ? "disconnected" : other ? "busy" : control?.state ?? "standby";
+    const capabilities = state === "ready" || state === "paused" ? control?.capabilities : undefined;
     return { ...this.endpoint, state, device, backend, capabilities };
   }
 
-  async request(op: string, args: object, signal: AbortSignal): Promise<Result> {
+  client(): BridgeClient {
+    const owner = Symbol();
+    let closed = false;
+    const check = () => {
+      if (closed || this.stopped) throw new Error("Bridge 客户端已关闭");
+    };
+    const release = () => {
+      const session = this.session;
+      if (session?.control?.owner === owner) this.release(session, session.control);
+    };
+    return {
+      status: async () => {
+        check();
+        return this.status(owner);
+      },
+      invite: async () => {
+        check();
+        const token = randomBytes(16).toString("base64url");
+        const expiresAt = Date.now() + 300_000;
+        this.invitation = { token, expiresAt };
+        return { code: pairingCode({ ...this.identity, token }), expiresAt };
+      },
+      requestControl: async () => {
+        check();
+        const session = this.session;
+        if (session && !session.control) {
+          const control: Control = { id: randomUUID(), owner, state: "awaiting_confirmation" };
+          session.control = control;
+          this.arm(session, control, this.limits.approval);
+          send(session.socket, { type: "control", id: control.id });
+        }
+        return this.status(owner);
+      },
+      request: async (op, args, signal) => {
+        check();
+        return this.request(owner, op, args, signal);
+      },
+      disconnect: async () => {
+        check();
+        const control = this.session?.control;
+        if (control && control.owner !== owner) throw new Error("无法释放其他客户端的控制权");
+        release();
+      },
+      close: () => {
+        closed = true;
+        release();
+      },
+    };
+  }
+
+  private async request(owner: symbol, op: string, args: object, signal: AbortSignal): Promise<Result> {
     const session = this.session;
-    if (!session?.capabilities) throw new Error("请先连接手机并在手机上确认启动受控模式。");
-    if (session.paused) throw new Error("手机已暂停受控模式，请等待用户在手机上恢复。");
-    if (!session.capabilities.includes(op)) throw new Error(`当前授权模式不支持 ${op}。`);
-    if (session.pending) throw new Error("请等待上一次操作完成。");
+    const control = session?.control;
+    if (!session || !control) throw new Error("请先用 adrive_status 检查手机，待命时调用 adrive_request_control。");
+    if (control.owner !== owner) throw new Error("手机正在由其他客户端操控。");
+    if (control.state === "paused") throw new Error("手机已暂停受控模式，请等待用户在手机上恢复。");
+    if (control.state !== "ready") throw new Error("请等待手机授权，只有 ready 状态可以操作。");
+    if (!control.capabilities?.includes(op)) throw new Error("当前授权模式不支持此操作。");
+    if (control.pending) throw new Error("请等待上一次操作完成。");
     signal.throwIfAborted();
-    const abort = () => this.disconnect();
-    const timeout = setTimeout(abort, 30_000);
+    this.arm(session, control, this.limits.idle);
+    const id = randomUUID();
+    const abort = () => {
+      if (control.pending?.id === id) this.release(session, control);
+    };
+    const timeout = setTimeout(abort, this.limits.operation);
     signal.addEventListener("abort", abort, { once: true });
     try {
       return await new Promise<Result>((resolve, reject) => {
-        const id = randomUUID();
-        session.pending = { id, resolve, reject };
+        control.pending = { id, resolve, reject };
         send(session.socket, { type: "request", id, op, args });
       });
     } finally {
@@ -171,19 +316,13 @@ export class Bridge {
     }
   }
 
-  disconnect() {
-    const session = this.session;
-    this.session = undefined;
-    session?.pending?.reject(new Error("连接已断开。刚才的操作可能已经执行，请先核实结果。"));
-    session?.socket.destroy();
-  }
-
   stop() {
     this.stopped = true;
     clearTimeout(this.retry);
     this.listener?.close();
     this.dialing?.destroy();
-    this.disconnect();
+    this.invitation = undefined;
+    this.dropSession();
     for (const socket of this.sockets) socket.destroy();
   }
 }

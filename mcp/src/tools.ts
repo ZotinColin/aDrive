@@ -1,7 +1,9 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
-import type { Bridge } from "./bridge.js";
+import type { BridgeClient } from "./bridge.js";
+import { version } from "./config.js";
+import { registerPairingTool } from "./pairing-tool.js";
 
 const pixel = z.int().nonnegative().max(65535);
 const point = {
@@ -102,29 +104,26 @@ function compactInspection(data: Record<string, unknown>) {
   return { ...screen, nodes: visible };
 }
 
-export function createMcpServer(bridge: Bridge) {
-  const server = new McpServer({ name: "adrive", version: "0.1.4" });
+export function createMcpServer(bridge: BridgeClient) {
+  const server = new McpServer({ name: "adrive", version });
   server.registerTool("adrive_status", {
-    description: "查看连接方向、地址、手机、授权状态和支持的操作。仅 ready 时允许读屏和操控。paused 表示用户已暂停，只有用户能在手机上恢复。",
+    description: "查看 Bridge、手机与本客户端的控制状态。standby 可申请，awaiting_confirmation 等待手机确认，busy 表示其他客户端占用，paused 仅手机端可恢复。仅 ready 时可读屏和操控。",
     annotations: { readOnlyHint: true },
-  }, () => text(JSON.stringify(bridge.status())));
+  }, async () => text(JSON.stringify(await bridge.status())));
 
-  server.registerTool("adrive_pairing", {
-    description: "获取扫码或粘贴配对步骤。此工具不会显示或复制配对码。",
-    annotations: { readOnlyHint: true },
-  }, () => text(
-    "请用户在 MCP 主机的 mcp 目录自行执行 node dist/index.js --qr，用手机扫码。" +
-    "也可使用 node dist/index.js --copy 复制配对码，在手机上粘贴。若配置了 --state-dir，需使用同一个目录。" +
-    "请勿将二维码或配对码发到对话中。手机主动连接对应 MCP --listen，手机等待连接对应 MCP --connect。" +
-    "连接后在手机上确认启动受控模式。"
-  ));
+  registerPairingTool(server, bridge);
+
+  server.registerTool("adrive_request_control", {
+    description: "用户需要操作手机且状态为 standby 时申请受控。可能触发手机确认，已信任时可自动授权。立即返回状态，随后调用 adrive_status 检查是否 ready。用户拒绝后请勿反复申请。任务完成后调用 adrive_disconnect。",
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  }, async () => text(JSON.stringify(await bridge.requestControl())));
 
   server.registerTool("adrive_disconnect", {
-    description: "断开当前连接并结束授权，暂停期间也可断开。下次连接需在手机上重新确认。",
+    description: "取消本客户端的申请或结束本次受控，让手机回到在线待命。暂停时也可释放。",
     annotations: { readOnlyHint: false, destructiveHint: false },
-  }, () => {
-    bridge.disconnect();
-    return text("已断开");
+  }, async () => {
+    await bridge.disconnect();
+    return text("已释放本客户端的控制权");
   });
 
   for (const [op, tool] of Object.entries(operations)) {

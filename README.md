@@ -1,32 +1,30 @@
 # aDrive
 
-让支持 stdio MCP 的 Agent 在你授权后操作 Android 手机。支持截图、读取控件、点击、滑动、输入和打开应用。手机端采用 [Miuix](https://github.com/miuix-kotlin-multiplatform/miuix)，可选无障碍、Shizuku 或 Root。
+授权 Agent 操作 Android 手机。支持截图、读取控件、点击、滑动、输入和打开应用。手机端采用 [Miuix](https://github.com/miuix-kotlin-multiplatform/miuix)，可选无障碍、Shizuku 或 Root。
 
 ## 下载安装
 
-从 [GitHub Releases](https://github.com/wlyzqm/aDrive/releases/latest) 下载 0.1.4 的两个文件。
+从 [GitHub Releases](https://github.com/wlyzqm/aDrive/releases/latest) 下载配套的两个文件。升级到 0.2.0 时请同时更新两端。
 
-- **手机** · 在 Android 11 及以上设备安装 `aDrive-0.1.4.apk`。从调试版首次切换到正式版需先卸载旧版，手机端保存的配对和信任会一并清除。
-- **Agent 主机** · 安装 Node.js 22 或更高版本，解压 `aDrive-mcp-0.1.4.zip`，进入 `aDrive` 目录。压缩包已含运行依赖。
+- **手机** · Android 11 及以上，安装 `aDrive-0.2.0.apk`。
+- **电脑** · 安装 Node.js 22 的最新补丁版或更高版本，解压 `aDrive-mcp-0.2.0.zip`。包含 Bridge、MCP 和运行依赖。
 
 ## 快速连接
 
-以手机主动连接 Codex 为例。将以下内容加入 MCP 配置，把脚本路径和 `192.168.1.20` 换成实际绝对路径及手机可达的主机地址，再启动客户端。
+同一局域网内，以 Codex 为例。将下方脚本路径换成解压后的绝对路径，加入 MCP 配置并启动新会话。MCP 会自动启动或复用后台 Bridge。
 
 ```toml
 [mcp_servers.adrive]
 command = "node"
-args = ["/path/to/aDrive/mcp/dist/index.js", "--listen", "192.168.1.20", "--port", "7878"]
+args = ["/path/to/aDrive/mcp/dist/index.js"]
 ```
 
-1. 在主机的 `aDrive` 目录运行 `node mcp/dist/index.js --qr`。请勿分享二维码或配对码。
-2. 手机到「设置」选择操控方式并授权。纯文本模型建议选择无障碍。
-3. 在「Agent」扫码配对，填写连接名称，选择「手机主动连接」，填入同一地址和端口，点「保存并连接」。核对对端后点「启动受控」。
-4. 让 Agent 调用 `adrive_status`，状态为 `ready` 即可操作。以后在「开始」点大开关即可重连或断开。
+1. 手机在「设置」选择操控方式并授权。纯文本模型建议使用无障碍。
+2. 对 Agent 说「显示 aDrive 配对二维码」。如果客户端不显示图片，改说「给我可粘贴的 aDrive 配对邀请」。
+3. 在「Agent」扫码或粘贴，核对连接信息后点「保存并连接」。邀请 5 分钟内有效，只能使用一次。
+4. 手机显示「在线 · 待命」后，告诉 Agent 需要它做什么，在手机上确认操控申请。以后点「开始」的大开关即可重连或断开。
 
-## 文档
-
-[使用指南](docs/usage.md) · [MCP 工具](docs/tools.md) · [开发与构建](docs/development.md) · [文档目录](docs/README.md)
+[主动连接与被动连接、EasyTier、常驻部署](docs/usage.md) · [MCP 工具](docs/tools.md) · [开发与构建](docs/development.md) · [文档目录](docs/README.md)
 
 ## 许可证
 

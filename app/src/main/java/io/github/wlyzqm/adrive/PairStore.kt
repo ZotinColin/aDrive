@@ -90,6 +90,23 @@ internal class PairStore(
         listOf(latest) + pairs.filterNot { it.code == pair.code }
     }
 
+    // Promote a short-lived invitation only after the pinned Bridge accepts it.
+    // Trust belongs to the complete persistent identity, never the invitation.
+    fun online(pair: SavedPair, code: String): SavedPair {
+        var accepted = pair.copy(code = code, trusted = false, lastConnected = true)
+        update { pairs ->
+            validate(accepted)
+            val old = pairs.find { it.code == code }
+            if (old != null) {
+                accepted = accepted.copy(name = old.name.ifBlank { pair.name }, trusted = old.trusts(code))
+            }
+            listOf(accepted) + pairs.filterNot { it.code == pair.code || it.code == code }.map {
+                if (it.lastConnected) it.copy(lastConnected = false) else it
+            }
+        }
+        return accepted
+    }
+
     fun connected(pair: SavedPair, trust: Boolean) = update { pairs ->
         validate(pair)
         listOf(pair.copy(trusted = trust, lastConnected = true)) +

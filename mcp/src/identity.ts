@@ -1,7 +1,6 @@
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { generate } from "selfsigned";
 import { z } from "zod";
 
 const credentials = z.object({
@@ -23,6 +22,7 @@ export async function loadIdentity(dir: string): Promise<Identity> {
   }
 
   await mkdir(dir, { recursive: true, mode: 0o700 });
+  const { generate } = await import("selfsigned");
   const pair = await generate([{ name: "commonName", value: "aDrive" }], {
     keyType: "ec",
     curve: "P-256",

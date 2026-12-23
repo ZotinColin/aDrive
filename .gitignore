@@ -16,3 +16,4 @@ dist/
 .adrive/
 .env
 identity.json
+.codex-attachments/

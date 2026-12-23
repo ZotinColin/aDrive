@@ -12,15 +12,14 @@ import io.github.wlyzqm.adrive.control.DriveAccessibilityService
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.io.IOException
 import java.net.BindException
-import java.net.ConnectException
-import java.net.SocketTimeoutException
-import java.net.UnknownHostException
+import java.net.ProtocolException
 import javax.net.ssl.SSLException
 
 internal enum class Phase(val label: String) {
-    IDLE("未连接"), DIALING("正在连接"), LISTENING("等待 MCP 连接"),
-    PAIRED("等待确认"), STARTING("正在启动"), ACTIVE("受控中"), PAUSED("已暂停")
+    IDLE("未连接"), DIALING("等待主机上线"), LISTENING("等待主机连接"),
+    STANDBY("在线 · 待命"), PAIRED("等待确认"), STARTING("正在启动"), ACTIVE("受控中"), PAUSED("已暂停")
 }
 
 internal data class SessionState(
@@ -39,6 +38,7 @@ class SessionService : Service() {
     companion object {
         const val CONNECT = "connect"
         const val APPROVE = "approve"
+        const val REJECT = "reject"
         const val PAUSE = "pause"
         const val RESUME = "resume"
         const val STOP = "stop"
@@ -49,10 +49,11 @@ class SessionService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var link: PhoneLink? = null
+    private var request: PhoneLink.Control? = null
+    private var savedPair: SavedPair? = null
     private var engine: ControlEngine? = null
     private var bar: ControlBar? = null
     private var changing = false
-    private var pendingPair: SavedPair? = null
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = end("息屏已断开")
     }
@@ -73,14 +74,21 @@ class SessionService : Service() {
     override fun onBind(intent: Intent?) = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            CONNECT -> if (link == null) connect(intent)
-            APPROVE -> if (current.value.id == intent.getLongExtra("id", -1L)) {
-                approve(intent.getBooleanExtra("overlay", false), intent.getBooleanExtra("trust", false))
+        val state = current.value
+        if (intent?.action == CONNECT) {
+            if (link == null) connect(intent)
+        } else if (intent != null && intent.getLongExtra("id", -1L) == state.id) {
+            when (intent.action) {
+                APPROVE -> approve(intent.getBooleanExtra("overlay", false), intent.getBooleanExtra("trust", false))
+                REJECT -> if (state.phase == Phase.PAIRED) {
+                    val offer = request
+                    standby()
+                    scope.launch(Dispatchers.IO) { offer?.release() }
+                }
+                PAUSE -> if (state.phase == Phase.ACTIVE) toggle()
+                RESUME -> if (state.phase == Phase.PAUSED) toggle()
+                STOP -> end("已停止")
             }
-            PAUSE -> if (current.value.phase == Phase.ACTIVE) toggle()
-            RESUME -> if (current.value.phase == Phase.PAUSED && current.value.id == intent.getLongExtra("id", -1L)) toggle()
-            STOP -> end("已停止")
         }
         if (link == null) stopSelf(startId)
         return START_NOT_STICKY
@@ -92,63 +100,85 @@ class SessionService : Service() {
         val port = intent.getIntExtra("port", 7878)
         val backend = intent.getStringExtra("backend") ?: return
         val code = intent.getStringExtra("code").orEmpty()
+        if (!Pairing.valid(code) || port !in 1..65535) {
+            end("连接参数无效，请检查配对码和端口")
+            return
+        }
         val pairing = Pairing(code)
         val rememberCode = intent.getBooleanExtra("remember", false)
         val overlay = intent.getBooleanExtra("overlay", false)
         val name = intent.getStringExtra("name").orEmpty()
         val pair = SavedPair(code, name = name, host = address, port = port, passive = host == null)
-        pendingPair = pair.takeIf { rememberCode }
-        val connection = PhoneLink(host, port, pairing, backend, Build.MODEL)
+        val connection = PhoneLink(host, port, pairing, backend, Build.MODEL, intent.getLongExtra("expiresAt", 0L))
         link = connection
         val initial = SessionState(
             if (host == null) Phase.LISTENING else Phase.DIALING,
             host?.let { "$it:$port" } ?: "端口 $port",
             pairing.fingerprint, backend, agent = pair.label, rememberCode = rememberCode, id = System.nanoTime()
         )
-        try {
-            publish(initial)
-        } catch (e: SecurityException) {
-            end("前台服务未获授权")
-            return
-        }
         scope.launch {
             try {
+                publish(initial)
                 connection.run(
-                    onPaired = { peer ->
-                        launch(Dispatchers.Main) {
-                            val trusted = rememberCode && withContext(Dispatchers.IO) {
-                                PairStore(applicationContext).all().any { it.trusts(code) }
+                    onPaired = { peer, permanentCode ->
+                        val stored = if (rememberCode) {
+                            try {
+                                PairStore(applicationContext).online(pair, permanentCode)
+                            } catch (e: IOException) {
+                                throw IllegalStateException("无法保存配对记录，请重新配对", e)
                             }
+                        } else null
+                        withContext(Dispatchers.Main.immediate) {
                             if (link === connection) {
-                                publish(initial.copy(phase = Phase.PAIRED, peer = peer, trusted = trusted))
-                                if (trusted) approve(overlay, true)
+                                savedPair = stored
+                                publish(initial.copy(phase = Phase.STANDBY, peer = peer,
+                                    agent = stored?.label ?: pair.label, trusted = stored?.trusted == true,
+                                    id = System.nanoTime()))
                             }
                         }
                     },
-                    onDisconnect = {
-                        launch(Dispatchers.Main) {
-                            if (link === connection) end("连接已断开")
+                    onControl = { offer ->
+                        withContext(Dispatchers.Main.immediate) {
+                            if (link === connection && offer.current()) {
+                                request = offer
+                                val waiting = current.value.copy(phase = Phase.PAIRED, id = System.nanoTime())
+                                publish(waiting)
+                                if (waiting.trusted) approve(overlay, true)
+                            }
+                        }
+                    },
+                    onRelease = { offer ->
+                        withContext(Dispatchers.Main.immediate) { if (request === offer) standby() }
+                    },
+                    onRetry = { message ->
+                        withContext(Dispatchers.Main.immediate) {
+                            if (link === connection) {
+                                clearControl()
+                                publish(initial.copy(agent = current.value.agent, message = message, id = System.nanoTime()))
+                            }
                         }
                     }
                 )
             } catch (e: Exception) {
                 if (link === connection) end(when (e) {
                     is BindException -> "端口不可用，请更换端口"
-                    is SSLException -> "未通过 TLS 校验，请核对配对码与系统时间"
-                    is SocketTimeoutException -> "连接超时，请检查网络"
-                    is ConnectException, is UnknownHostException -> "无法连接 MCP，请检查地址和端口"
-                    else -> "连接已断开，请检查配对码和 MCP 状态"
+                    is ProtocolException, is IllegalStateException -> e.message ?: "配对失败，请重新扫码"
+                    is SecurityException -> "前台服务未获授权"
+                    is SSLException -> "证书校验失败，请核对配对码与系统时间"
+                    else -> "连接异常，请检查配对码与 Bridge 版本"
                 })
             }
         }
     }
 
+    private fun unlocked() = getSystemService(PowerManager::class.java)!!.isInteractive &&
+        !getSystemService(KeyguardManager::class.java)!!.isDeviceLocked
+
     private fun approve(overlay: Boolean, trust: Boolean) {
-        val connection = link ?: return
+        val offer = request ?: return
         val paired = current.value
-        if (paired.phase != Phase.PAIRED) return
-        if (!getSystemService(PowerManager::class.java)!!.isInteractive ||
-            getSystemService(KeyguardManager::class.java)!!.isDeviceLocked) {
+        if (paired.phase != Phase.PAIRED || !offer.current()) return
+        if (!unlocked()) {
             end("请解锁手机后重试")
             return
         }
@@ -159,55 +189,59 @@ class SessionService : Service() {
                     "accessibility" -> check(AccessState.accessibilityReady()) { "请启用无障碍服务" }
                     "shizuku" -> check(AccessState.shizukuReady()) { "请启动并授权 Shizuku" }
                 }
-                val pair = pendingPair
-                pendingPair = null
+                // Give the confirmation activity time to leave the foreground.
+                delay(350)
+                if (request !== offer || !offer.current()) return@launch
+                check(unlocked()) { "请解锁手机后重试" }
                 if (overlay && Settings.canDrawOverlays(this@SessionService)) {
-                    bar = ControlBar(this@SessionService, ::toggle) { end("已停止") }.also { it.show() }
+                    bar = ControlBar(this@SessionService,
+                        { if (request === offer) toggle() },
+                        { if (request === offer) end("已停止") }).also { it.show() }
                 }
                 val control = ControlEngine(applicationContext, paired.backend)
                 engine = control
-                // Let the pairing activity leave the foreground before the first capture.
-                delay(350)
-                if (link !== connection) return@launch
-                withContext(Dispatchers.IO) {
-                    connection.approve(control.capabilities, control::execute)
-                    if (pair != null) PairStore(applicationContext).connected(pair, trust)
+                val pair = savedPair
+                val ready = withContext(Dispatchers.IO) {
+                    if (!offer.approve(control.capabilities, control::execute)) return@withContext false
+                    if (pair != null && trust && !pair.trusted) PairStore(applicationContext).connected(pair, true)
+                    true
                 }
-                if (link !== connection) return@launch
-                publish(paired.copy(phase = Phase.ACTIVE))
+                if (!ready || request !== offer || !offer.current()) return@launch
+                savedPair = pair?.copy(trusted = trust)
+                publish(paired.copy(phase = Phase.ACTIVE, trusted = savedPair?.trusted == true))
             } catch (e: Exception) {
-                if (link === connection) end(e.message ?: "启动失败")
+                if (request === offer && offer.current()) end(e.message ?: "启动失败")
             }
         }
     }
 
     private fun toggle() {
-        val connection = link ?: return
+        val offer = request ?: return
         val state = current.value
-        if (changing || state.phase !in listOf(Phase.ACTIVE, Phase.PAUSED)) return
+        if (!offer.current() || changing || state.phase !in listOf(Phase.ACTIVE, Phase.PAUSED)) return
         changing = true
         scope.launch {
             try {
                 if (state.phase == Phase.ACTIVE) {
-                    connection.blockRequests()
+                    offer.blockRequests()
                     bar?.setPaused(true)
                     publish(state.copy(phase = Phase.PAUSED))
                     engine?.close()
                     engine = null
-                    withContext(Dispatchers.IO) { connection.announcePause() }
+                    withContext(Dispatchers.IO) { offer.announcePause() }
                 } else {
-                    check(!getSystemService(KeyguardManager::class.java)!!.isDeviceLocked) { "请解锁手机" }
+                    check(unlocked()) { "请解锁手机" }
                     val control = ControlEngine(applicationContext, state.backend)
                     engine = control
-                    withContext(Dispatchers.IO) { connection.resume(control::execute) }
-                    if (link !== connection) return@launch
+                    withContext(Dispatchers.IO) { offer.resume(control::execute) }
+                    if (request !== offer || !offer.current()) return@launch
                     bar?.setPaused(false)
                     publish(state.copy(phase = Phase.ACTIVE))
                 }
             } catch (e: Exception) {
-                if (link === connection) end(e.message ?: "连接已断开")
+                if (request === offer && offer.current()) end(e.message ?: "连接已断开")
             } finally {
-                if (link === connection) changing = false
+                if (request === offer) changing = false
             }
         }
     }
@@ -216,35 +250,51 @@ class SessionService : Service() {
         val immutable = PendingIntent.FLAG_IMMUTABLE
         val open = PendingIntent.getActivity(this, 0,
             Intent(this, MainActivity::class.java).setAction(SHOW_CONNECTION), immutable)
-        val stop = PendingIntent.getService(this, 0, Intent(this, SessionService::class.java).setAction(STOP), immutable)
+        fun action(name: String) = PendingIntent.getService(this, state.id.hashCode(),
+            Intent(this, SessionService::class.java).setAction(name).putExtra("id", state.id), immutable)
+        val detail = when (state.phase) {
+            Phase.PAIRED -> "${state.agent} 请求操控，点按查看并确认"
+            Phase.STANDBY -> "${state.agent} 已连接，等待操控申请"
+            else -> state.message.ifBlank { state.peer }
+        }
         val notification = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_link)
-            .setContentTitle("aDrive · ${state.phase.label}").setContentText(state.peer)
+            .setContentTitle("aDrive · ${state.phase.label}").setContentText(detail)
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
             .apply {
-                if (state.phase == Phase.ACTIVE) {
-                    val pause = PendingIntent.getService(this@SessionService, 0,
-                        Intent(this@SessionService, SessionService::class.java).setAction(PAUSE), immutable)
-                    addAction(Notification.Action.Builder(null, "暂停", pause).build())
+                if (state.phase == Phase.ACTIVE) addAction(Notification.Action.Builder(null, "暂停", action(PAUSE)).build())
+                if (state.phase == Phase.PAIRED && !state.trusted) {
+                    addAction(Notification.Action.Builder(null, "拒绝", action(REJECT)).build())
                 }
             }
-            .addAction(Notification.Action.Builder(null, "断开", stop).build())
+            .addAction(Notification.Action.Builder(null, "断开", action(STOP)).build())
             .apply { if (Build.VERSION.SDK_INT >= 31) setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE) }
             .build()
         startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         current.value = state
     }
 
-    private fun end(message: String) {
-        val old = link
-        link = null
-        pendingPair = null
+    private fun clearControl() {
+        request?.blockRequests()
+        request = null
         changing = false
         engine?.close()
         engine = null
-        old?.close()
         bar?.hide()
         bar = null
+    }
+
+    private fun standby() {
+        clearControl()
+        publish(current.value.copy(phase = Phase.STANDBY, trusted = savedPair?.trusted == true, id = System.nanoTime()))
+    }
+
+    private fun end(message: String) {
+        val old = link
+        link = null
+        savedPair = null
+        clearControl()
+        old?.close()
         current.value = SessionState(message = message)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()

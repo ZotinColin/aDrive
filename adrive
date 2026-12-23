@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec node --max-old-space-size=96 --max-semi-space-size=2 "$base/mcp/dist/index.js" "$@"
