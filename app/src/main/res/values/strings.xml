@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">aDrive</string>
+    <string name="accessibility_description">在你确认启动受控模式后，允许已配对的 Agent 读取屏幕内容、截图、执行手势和输入文字。息屏或断开连接即停止。</string>
+    <style name="AppTheme" parent="android:style/Theme.DeviceDefault.DayNight">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowActionBar">false</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>

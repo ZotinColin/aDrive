@@ -1,0 +1,141 @@
+package io.github.wlyzqm.adrive.control
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.ServiceConnection
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.IBinder
+import android.os.ParcelFileDescriptor
+import rikka.shizuku.Shizuku
+import java.io.Closeable
+import java.io.File
+import java.io.InputStream
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+import kotlin.system.exitProcess
+
+// The PNG can be much larger than a Binder transaction. Stream through a reliable
+// pipe, which reports a command failure to the reader at end of stream.
+internal class CommandRunner(private val root: Boolean) : Closeable {
+    private val timer = Executors.newSingleThreadScheduledExecutor()
+    private var process: Process? = null
+
+    @Synchronized
+    fun open(op: String, parameters: Array<out String>): ParcelFileDescriptor {
+        check(!timer.isShutdown) { "会话已停止" }
+        val command = Commands.arguments(op, parameters)
+        val argv = if (root) listOf("su", "-c", "exec " + command.joinToString(" ")) else command
+        val builder = ProcessBuilder(argv)
+        if (op == "screenshot") builder.redirectError(File("/dev/null")) else builder.redirectErrorStream(true)
+        val (read, write) = ParcelFileDescriptor.createReliablePipe()
+        val child = try {
+            builder.start()
+        } catch (e: Exception) {
+            read.close()
+            write.close()
+            throw e
+        }
+        process = child
+        val deadline = timer.schedule({
+            runCatching { write.closeWithError("执行超时") }
+            child.destroyForcibly()
+        }, 10, TimeUnit.SECONDS)
+        thread(name = "aDrive-output") {
+            try {
+                val output = ParcelFileDescriptor.AutoCloseOutputStream(write)
+                child.inputStream.use { it.copyTo(output) }
+                check(child.waitFor() == 0) { "系统命令失败，请检查授权" }
+                output.close()
+            } catch (e: Exception) {
+                runCatching { write.closeWithError(e.message ?: "执行失败") }
+            } finally {
+                deadline.cancel(false)
+                child.destroyForcibly()
+            }
+        }
+        return read
+    }
+
+    @Synchronized
+    override fun close() {
+        timer.shutdownNow()
+        process?.destroyForcibly()
+        process = null
+    }
+}
+
+// Constructed by Shizuku via its public no-argument constructor in a separate process.
+class DriveUserService : IControlService.Stub() {
+    private val commands = CommandRunner(root = false)
+    override fun execute(operation: String, parameters: Array<String>) = commands.open(operation, parameters)
+    override fun destroy() {
+        commands.close()
+        exitProcess(0)
+    }
+}
+
+internal class PrivilegedControl(context: Context, root: Boolean) : Closeable, ServiceConnection {
+    private val local = if (root) CommandRunner(root = true) else null
+    private val args = Shizuku.UserServiceArgs(ComponentName(context, DriveUserService::class.java))
+        .daemon(false).processNameSuffix("control")
+    private val remote = CompletableFuture<IControlService>()
+    private var bound = false
+    @Volatile private var closed = false
+
+    override fun onServiceConnected(name: ComponentName, service: IBinder) {
+        remote.complete(IControlService.Stub.asInterface(service))
+    }
+
+    override fun onServiceDisconnected(name: ComponentName) {
+        remote.completeExceptionally(IllegalStateException("Shizuku 服务已断开"))
+    }
+
+    @Synchronized
+    private fun bind() {
+        check(!closed && AccessState.shizukuReady()) { "Shizuku 未连接或未授权" }
+        if (!bound) {
+            Shizuku.bindUserService(args, this)
+            bound = true
+        }
+    }
+
+    private fun stream(op: String, inputs: Array<out String>): InputStream {
+        val fd = local?.open(op, inputs) ?: run {
+            bind()
+            val service = remote.get(6, TimeUnit.SECONDS)
+            check(!closed && service.asBinder().pingBinder()) { "Shizuku 服务已断开" }
+            service.execute(op, inputs)
+        }
+        return ParcelFileDescriptor.AutoCloseInputStream(fd)
+    }
+
+    fun screenshot(): Bitmap = stream("screenshot", emptyArray()).use { input ->
+        val result = BitmapFactory.decodeStream(input) ?: error("无法解码截图，请检查授权")
+        // Finish the stream so that a late failure of screencap is also surfaced.
+        val tail = ByteArray(4096)
+        while (input.read(tail) != -1) Unit
+        result
+    }
+
+    fun run(op: String, vararg inputs: String): String {
+        val output = stream(op, inputs).bufferedReader().use { it.readText() }
+        check(output.lineSequence().none { it.startsWith("Error") || it.startsWith("Exception") }) {
+            "系统拒绝操作，请检查应用或授权"
+        }
+        return output
+    }
+
+    @Synchronized
+    override fun close() {
+        closed = true
+        local?.close()
+        remote.cancel(true)
+        if (bound) {
+            bound = false
+            runCatching { Shizuku.unbindUserService(args, this, true) }
+        }
+    }
+}

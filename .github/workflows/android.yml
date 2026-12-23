@@ -1,0 +1,53 @@
+name: Android and MCP
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: mcp/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Set up Android build tools
+        run: |
+          sdkmanager "platforms;android-36" "build-tools;35.0.0"
+          mkdir -p ~/.gradle
+          echo 'org.gradle.jvmargs=-Xmx1536m -XX:MaxMetaspaceSize=512m -XX:ActiveProcessorCount=2 -Dfile.encoding=UTF-8' >> ~/.gradle/gradle.properties
+      - name: Build and test the stdio MCP
+        working-directory: mcp
+        run: |
+          npm ci
+          npm test
+      - name: Run Android unit tests and Kotlin to Node integration tests
+        run: ./gradlew --no-daemon :app:testDebugUnitTest
+      - name: Build and verify debug APK
+        run: |
+          ./gradlew --no-daemon :app:assembleDebug
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/aDrive-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify dist/aDrive-debug.apk
+          cd dist
+          sha256sum aDrive-debug.apk | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aDrive-debug
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
