@@ -22,6 +22,7 @@ import java.io.IOException
 import java.net.ServerSocket
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLHandshakeException
+import kotlin.concurrent.thread
 
 class PhoneLinkTest {
     @get:Rule val state = TemporaryFolder()
@@ -58,7 +59,9 @@ class PhoneLinkTest {
             "node", cli!!.absolutePath, "--state-dir", state.root.absolutePath, *args
         ).redirectError(ProcessBuilder.Redirect.INHERIT).start().also { process ->
             // A stalled stdio read cannot be interrupted by coroutine cancellation.
-            process.onExit().orTimeout(25, TimeUnit.SECONDS).exceptionally { process.destroyForcibly() }
+            thread(isDaemon = true, name = "MCP test timeout") {
+                if (!process.waitFor(25, TimeUnit.SECONDS)) process.destroyForcibly()
+            }
         }
 
         val pairingProcess = node("--pairing")

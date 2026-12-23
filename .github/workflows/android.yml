@@ -25,6 +25,7 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+          cache: gradle
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platforms;android-36 build-tools;35.0.0'
@@ -37,11 +38,13 @@ jobs:
         run: |
           npm ci
           npm test
-      - name: Run Android unit tests and Kotlin to Node integration tests
-        run: ./gradlew --no-daemon :app:testDebugUnitTest
+      - name: Run Android unit tests, Kotlin to Node integration tests and build APK
+        run: |
+          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
+          grep '<testsuite ' app/build/test-results/testDebugUnitTest/*.xml
+          test -z "$(grep -l '<skipped' app/build/test-results/testDebugUnitTest/*.xml)"
       - name: Build and verify debug APK
         run: |
-          ./gradlew --no-daemon :app:assembleDebug
           mkdir -p dist
           cp app/build/outputs/apk/debug/app-debug.apk dist/aDrive-debug.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify dist/aDrive-debug.apk
