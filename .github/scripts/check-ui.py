@@ -32,8 +32,8 @@ def screen(*required):
             if left >= right or top >= bottom:
                 continue
             for key in ("text", "content-desc"):
-                label = node.get(key, "").strip()
-                if label:
+                for label in node.get(key, "").strip().splitlines():
+                    label = label.strip()
                     # Prefer the bottom tab when it has the same label as a page title.
                     point = ((left + right) // 2, (top + bottom) // 2)
                     if label not in nodes or point[1] > nodes[label][1]:
@@ -79,6 +79,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except Exception:
+        capture("failed")
+        raise
     finally:
         crashes = adb("logcat", "-b", "crash", "-d").decode(errors="replace")
         if APP in crashes:

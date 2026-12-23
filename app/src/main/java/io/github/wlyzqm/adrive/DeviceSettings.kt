@@ -49,7 +49,7 @@ internal fun DeviceSettings(
             0 -> "支持控件读屏和中文输入"
             1 -> "需先启动 Shizuku"
             else -> "通过 su 管理器授权"
-        }, enabled = editable || ready, onClick = if (editable && !ready) onAuthorize else null)
+        }, enabled = editable || ready, onClick = if (editable && (!ready || mode == 0)) onAuthorize else null)
     }
     pending?.let { next ->
         Prompt("切换到 ${names[next]}？", "切换", { pending = null }, {
