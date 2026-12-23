@@ -33,6 +33,7 @@ interface Session {
   device: string;
   backend: string;
   capabilities?: string[];
+  paused: boolean;
   pending?: { id: string; resolve: (value: Result) => void; reject: (err: Error) => void };
 }
 
@@ -116,7 +117,7 @@ export class Bridge {
           if (!session) {
             const { token, device, backend } = hello.parse(msg);
             if (!timingSafeEqual(Buffer.from(token), Buffer.from(this.identity.token))) return socket.destroy();
-            this.session = { socket, device, backend };
+            this.session = { socket, device, backend, paused: false };
             heartbeat();
             send(socket, { type: "paired" });
           } else if (session.socket !== socket) {
@@ -126,6 +127,8 @@ export class Bridge {
             send(socket, { type: "pong" });
           } else if (!session.capabilities) {
             session.capabilities = ready.parse(msg).capabilities;
+          } else if (msg.type === "paused" || msg.type === "resumed") {
+            session.paused = msg.type === "paused";
           } else if (msg.type === "result" && session.pending && msg.id === session.pending.id) {
             session.pending.resolve(result.parse(msg));
             session.pending = undefined;
@@ -140,14 +143,16 @@ export class Bridge {
   }
 
   status() {
-    const { device, backend, capabilities } = this.session ?? {};
-    const state = capabilities ? "ready" : this.session ? "awaiting_confirmation" : "disconnected";
+    const { device, backend, capabilities, paused } = this.session ?? {};
+    let state = this.session ? "awaiting_confirmation" : "disconnected";
+    if (capabilities) state = paused ? "paused" : "ready";
     return { ...this.endpoint, state, device, backend, capabilities };
   }
 
   async request(op: string, args: object, signal: AbortSignal): Promise<Result> {
     const session = this.session;
     if (!session?.capabilities) throw new Error("请先连接手机并在手机上确认启动受控模式。");
+    if (session.paused) throw new Error("手机已暂停受控模式，请等待用户在手机上恢复。");
     if (!session.capabilities.includes(op)) throw new Error(`当前授权模式不支持 ${op}。`);
     if (session.pending) throw new Error("请等待上一次操作完成。");
     signal.throwIfAborted();

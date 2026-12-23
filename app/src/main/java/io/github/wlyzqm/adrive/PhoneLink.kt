@@ -71,6 +71,8 @@ internal class PhoneLink(
     @Volatile private var socket: Socket? = null
     @Volatile private var output: OutputStream? = null
     @Volatile private var execute: ((String, JSONObject) -> JSONObject)? = null
+    @Volatile private var paused = false
+    @Volatile private var generation = 0L
 
     suspend fun run(onPaired: (String) -> Unit, onDisconnect: () -> Unit) = withContext(Dispatchers.IO) {
         val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(pairing), null) }
@@ -127,6 +129,22 @@ internal class PhoneLink(
         }
     }
 
+    // Close the local gate before a potentially slow network write. A new engine
+    // on resume invalidates every screenshot and pending command from before pause.
+    fun blockRequests() {
+        paused = true
+        generation++
+    }
+
+    fun announcePause() = send(JSONObject().put("type", "paused"))
+
+    fun resume(handler: (String, JSONObject) -> JSONObject) = synchronized(writeLock) {
+        check(paused && !closed.get())
+        execute = handler
+        paused = false
+        send(JSONObject().put("type", "resumed"))
+    }
+
     private suspend fun listen(input: BufferedInputStream, onDisconnect: () -> Unit) = coroutineScope {
         val heartbeat = launch {
             try {
@@ -144,19 +162,25 @@ internal class PhoneLink(
                 when (request.getString("type")) {
                     "pong" -> continue
                     "request" -> {
+                        val epoch = generation
                         val handler = synchronized(writeLock) { execute }
                         check(handler != null) { "手机尚未授权" }
                         check(busy.compareAndSet(false, true)) { "指令重叠" }
                         launch {
                             try {
                                 val id = request.getString("id")
-                                val result = try {
+                                var result = try {
                                     check(!closed.get())
+                                    check(!paused && epoch == generation) { "手机已暂停操控" }
                                     handler(request.getString("op"), request.getJSONObject("args")).put("ok", true)
                                 } catch (e: Exception) {
                                     JSONObject().put("ok", false).put("error", e.message ?: "操作失败")
                                 }
                                 synchronized(writeLock) {
+                                    if (paused || epoch != generation) {
+                                        result = JSONObject().put("ok", false)
+                                            .put("error", "手机已暂停，操作可能已执行，请恢复后核对")
+                                    }
                                     if (!closed.get()) send(result.put("type", "result").put("id", id))
                                     busy.set(false)
                                 }

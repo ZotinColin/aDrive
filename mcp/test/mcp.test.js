@@ -64,11 +64,11 @@ async function fixture(t, mode) {
   return { client, call, status, phone, token };
 }
 
-test("手机主动连接，校验身份、手机确认、截图、输入与断线撤权", { timeout: 15_000 }, async t => {
+test("手机主动连接，校验身份、手机确认、截图、暂停与恢复、输入及断线撤权", { timeout: 15_000 }, async t => {
   const { client, call, status, phone, token } = await fixture(t, "listen");
   const { tools } = await client.listTools();
   assert.equal(tools.length, 10);
-  assert.equal(tools.some(tool => /shell/.test(tool.name)), false);
+  assert.equal(tools.some(tool => /shell|pause|resume/.test(tool.name)), false);
   assert.equal(JSON.stringify(await call("pairing")).includes(token), false);
 
   const wrong = await phone();
@@ -116,8 +116,21 @@ test("手机主动连接，校验身份、手机确认、截图、输入与断�
   const click = await read();
   assert.deepEqual(click.args, tapArgs);
   assert.equal((await call("key", { key: "home" })).isError, true);
+  // The phone may pause while an operation is still in flight.
+  send({ type: "paused" });
+  send({ type: "ping" });
+  assert.equal((await read()).type, "pong");
+  assert.equal((await status()).state, "paused");
   send({ type: "result", id: click.id, ok: false, error: "frame 已过期" });
-  assert.equal((await tap).isError, true);
+  const response = await tap;
+  assert.equal(response.isError, true);
+  assert.equal(response.content[0].text, "frame 已过期");
+  assert.equal((await call("screenshot")).isError, true);
+  assert.equal((await call("key", { key: "home" })).isError, true);
+  send({ type: "resumed" });
+  send({ type: "ping" });
+  assert.equal((await read()).type, "pong");
+  assert.equal((await status()).state, "ready");
 
   const input = call("text", { text: "手机\n中文" });
   assert.deepEqual((await read()).args, { text: "手机\n中文" });
@@ -142,6 +155,10 @@ test("手机被动监听，MCP 发起 TCP、提供 TLS 证书并主动断开", {
   assert.deepEqual(request.args, { key: "back" });
   send({ type: "result", id: request.id, ok: true, data: {} });
   assert.deepEqual((await result).content, [{ type: "text", text: "{}" }]);
+  send({ type: "paused" });
+  send({ type: "ping" });
+  assert.equal((await read()).type, "pong");
+  assert.equal((await status()).state, "paused");
   const closed = once(socket, "close");
   await call("disconnect");
   await closed;

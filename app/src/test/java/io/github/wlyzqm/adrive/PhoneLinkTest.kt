@@ -113,6 +113,17 @@ class PhoneLinkTest {
             assertEquals(123, data.getInt("x"))
             assertEquals(456, data.getInt("y"))
 
+            link.blockRequests()
+            link.announcePause()
+            withTimeout(3_000) {
+                while (mcp.status().getString("state") != "paused") delay(20)
+            }
+            assertTrue(mcp.call("tap", tap).getBoolean("isError"))
+            link.resume { _, _ -> JSONObject().put("data", JSONObject().put("resumed", true)) }
+            withTimeout(3_000) {
+                while (mcp.status().getString("state") != "ready") delay(20)
+            }
+            assertTrue(mcp.call("tap", tap).data().getBoolean("resumed"))
             mcp.call("disconnect")
             withTimeout(3_000) { disconnected.await() }
             assertEquals("disconnected", mcp.status().getString("state"))

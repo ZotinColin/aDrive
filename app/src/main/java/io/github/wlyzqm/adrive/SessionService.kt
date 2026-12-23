@@ -20,7 +20,7 @@ import javax.net.ssl.SSLException
 
 internal enum class Phase(val label: String) {
     IDLE("未连接"), DIALING("正在连接"), LISTENING("等待 MCP 连接"),
-    PAIRED("等待确认"), STARTING("正在启动"), ACTIVE("受控中")
+    PAIRED("等待确认"), STARTING("正在启动"), ACTIVE("受控中"), PAUSED("已暂停")
 }
 
 internal data class SessionState(
@@ -28,6 +28,8 @@ internal data class SessionState(
     val peer: String = "",
     val fingerprint: String = "",
     val backend: String = "",
+    val rememberCode: Boolean = false,
+    val trusted: Boolean = false,
     val message: String = "",
     val id: Long = 0
 )
@@ -36,6 +38,8 @@ class SessionService : Service() {
     companion object {
         const val CONNECT = "connect"
         const val APPROVE = "approve"
+        const val PAUSE = "pause"
+        const val RESUME = "resume"
         const val STOP = "stop"
         private const val CHANNEL = "control"
         private val current = MutableStateFlow(SessionState())
@@ -45,8 +49,9 @@ class SessionService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var link: PhoneLink? = null
     private var engine: ControlEngine? = null
-    private var bubble: StopBubble? = null
-    private var overlay = false
+    private var bar: ControlBar? = null
+    private var changing = false
+    private var pendingCode: String? = null
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = end("息屏已断开")
     }
@@ -69,7 +74,11 @@ class SessionService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             CONNECT -> if (link == null) connect(intent)
-            APPROVE -> if (current.value.id == intent.getLongExtra("id", -1L)) approve()
+            APPROVE -> if (current.value.id == intent.getLongExtra("id", -1L)) {
+                approve(intent.getBooleanExtra("overlay", false), intent.getBooleanExtra("trust", false))
+            }
+            PAUSE -> if (current.value.phase == Phase.ACTIVE) toggle()
+            RESUME -> if (current.value.phase == Phase.PAUSED && current.value.id == intent.getLongExtra("id", -1L)) toggle()
             STOP -> end("已停止")
         }
         if (link == null) stopSelf(startId)
@@ -80,14 +89,17 @@ class SessionService : Service() {
         val host = intent.getStringExtra("host")
         val port = intent.getIntExtra("port", 7878)
         val backend = intent.getStringExtra("backend") ?: return
-        val pairing = Pairing(intent.getStringExtra("code").orEmpty())
-        overlay = intent.getBooleanExtra("overlay", false)
+        val code = intent.getStringExtra("code").orEmpty()
+        val pairing = Pairing(code)
+        val rememberCode = intent.getBooleanExtra("remember", false)
+        val overlay = intent.getBooleanExtra("overlay", false)
+        pendingCode = if (rememberCode) code else null
         val connection = PhoneLink(host, port, pairing, backend, Build.MODEL)
         link = connection
         val initial = SessionState(
             if (host == null) Phase.LISTENING else Phase.DIALING,
             host?.let { "$it:$port" } ?: "端口 $port",
-            pairing.fingerprint, backend, id = System.nanoTime()
+            pairing.fingerprint, backend, rememberCode = rememberCode, id = System.nanoTime()
         )
         try {
             publish(initial)
@@ -100,7 +112,13 @@ class SessionService : Service() {
                 connection.run(
                     onPaired = { peer ->
                         launch(Dispatchers.Main) {
-                            if (link === connection) publish(initial.copy(phase = Phase.PAIRED, peer = peer))
+                            val trusted = rememberCode && withContext(Dispatchers.IO) {
+                                PairStore(applicationContext).load()?.trusts(code, backend) == true
+                            }
+                            if (link === connection) {
+                                publish(initial.copy(phase = Phase.PAIRED, peer = peer, trusted = trusted))
+                                if (trusted) approve(overlay, true)
+                            }
                         }
                     },
                     onDisconnect = {
@@ -121,7 +139,7 @@ class SessionService : Service() {
         }
     }
 
-    private fun approve() {
+    private fun approve(overlay: Boolean, trust: Boolean) {
         val connection = link ?: return
         val paired = current.value
         if (paired.phase != Phase.PAIRED) return
@@ -137,6 +155,17 @@ class SessionService : Service() {
                     "accessibility" -> check(AccessState.accessibilityReady()) { "请启用无障碍服务" }
                     "shizuku" -> check(AccessState.shizukuReady()) { "请启动并授权 Shizuku" }
                 }
+                val code = pendingCode
+                pendingCode = null
+                if (code != null && !paired.trusted) {
+                    withContext(Dispatchers.IO) {
+                        PairStore(applicationContext).save(code, if (trust) paired.backend else null)
+                    }
+                    if (link !== connection) return@launch
+                }
+                if (overlay && Settings.canDrawOverlays(this@SessionService)) {
+                    bar = ControlBar(this@SessionService, ::toggle) { end("已停止") }.also { it.show() }
+                }
                 val control = ControlEngine(applicationContext, paired.backend)
                 engine = control
                 // Let the pairing activity leave the foreground before the first capture.
@@ -145,11 +174,39 @@ class SessionService : Service() {
                 withContext(Dispatchers.IO) { connection.approve(control.capabilities, control::execute) }
                 if (link !== connection) return@launch
                 publish(paired.copy(phase = Phase.ACTIVE))
-                if (overlay && Settings.canDrawOverlays(this@SessionService)) {
-                    bubble = StopBubble(this@SessionService) { end("已停止") }.also { it.show() }
-                }
             } catch (e: Exception) {
                 if (link === connection) end(e.message ?: "启动失败")
+            }
+        }
+    }
+
+    private fun toggle() {
+        val connection = link ?: return
+        val state = current.value
+        if (changing || state.phase !in listOf(Phase.ACTIVE, Phase.PAUSED)) return
+        changing = true
+        scope.launch {
+            try {
+                if (state.phase == Phase.ACTIVE) {
+                    connection.blockRequests()
+                    bar?.setPaused(true)
+                    publish(state.copy(phase = Phase.PAUSED))
+                    engine?.close()
+                    engine = null
+                    withContext(Dispatchers.IO) { connection.announcePause() }
+                } else {
+                    check(!getSystemService(KeyguardManager::class.java)!!.isDeviceLocked) { "请解锁手机" }
+                    val control = ControlEngine(applicationContext, state.backend)
+                    engine = control
+                    withContext(Dispatchers.IO) { connection.resume(control::execute) }
+                    if (link !== connection) return@launch
+                    bar?.setPaused(false)
+                    publish(state.copy(phase = Phase.ACTIVE))
+                }
+            } catch (e: Exception) {
+                if (link === connection) end(e.message ?: "连接已断开")
+            } finally {
+                if (link === connection) changing = false
             }
         }
     }
@@ -162,6 +219,13 @@ class SessionService : Service() {
             .setSmallIcon(R.drawable.ic_link)
             .setContentTitle("aDrive · ${state.phase.label}").setContentText(state.peer)
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
+            .apply {
+                if (state.phase == Phase.ACTIVE) {
+                    val pause = PendingIntent.getService(this@SessionService, 0,
+                        Intent(this@SessionService, SessionService::class.java).setAction(PAUSE), immutable)
+                    addAction(Notification.Action.Builder(null, "暂停", pause).build())
+                }
+            }
             .addAction(Notification.Action.Builder(null, "断开", stop).build())
             .apply { if (Build.VERSION.SDK_INT >= 31) setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE) }
             .build()
@@ -172,11 +236,13 @@ class SessionService : Service() {
     private fun end(message: String) {
         val old = link
         link = null
+        pendingCode = null
+        changing = false
         engine?.close()
         engine = null
         old?.close()
-        bubble?.hide()
-        bubble = null
+        bar?.hide()
+        bar = null
         current.value = SessionState(message = message)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()

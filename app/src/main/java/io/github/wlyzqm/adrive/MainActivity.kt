@@ -80,13 +80,24 @@ class MainActivity : ComponentActivity() {
         var passive by rememberSaveable { mutableStateOf(prefs.getBoolean("passive", false)) }
         var host by rememberSaveable { mutableStateOf(prefs.getString("host", "").orEmpty()) }
         var port by rememberSaveable { mutableStateOf(prefs.getString("port", "7878").orEmpty()) }
-        var overlay by rememberSaveable { mutableStateOf(prefs.getBoolean("overlay", false)) }
+        var overlay by rememberSaveable { mutableStateOf(prefs.getBoolean("overlay", true)) }
         var code by remember { mutableStateOf("") }
+        val store = remember { PairStore(applicationContext) }
+        var saved by remember { mutableStateOf<SavedPair?>(null) }
+        var rememberCode by rememberSaveable { mutableStateOf(prefs.getBoolean("remember", true)) }
+        var storageBusy by remember { mutableStateOf(false) }
         var extras by rememberSaveable { mutableStateOf(false) }
         var root by remember { mutableStateOf(false) }
         var checking by remember { mutableStateOf(false) }
         var revision by remember { mutableIntStateOf(0) }
         val scope = rememberCoroutineScope()
+        LaunchedEffect(session.phase) {
+            if (session.phase == Phase.IDLE && rememberCode) {
+                saved = withContext(Dispatchers.IO) { store.load() }
+                if (code.isEmpty()) code = saved?.code.orEmpty()
+            }
+            if (session.phase == Phase.STARTING && session.trusted) moveTaskToBack(true)
+        }
         LifecycleResumeEffect(Unit) {
             revision++
             onPauseOrDispose {}
@@ -113,6 +124,33 @@ class MainActivity : ComponentActivity() {
             }
         }
         val canDraw = remember(revision) { Settings.canDrawOverlays(this) }
+        fun setOverlay(enabled: Boolean) {
+            if (enabled && !canDraw) settings(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, true)
+            overlay = enabled
+            prefs.edit().putBoolean("overlay", enabled).apply()
+        }
+
+        fun changeSavedPair(keep: Boolean) {
+            if (storageBusy) return
+            rememberCode = keep
+            prefs.edit().putBoolean("remember", keep).apply()
+            val previous = saved
+            storageBusy = true
+            scope.launch {
+                try {
+                    saved = withContext(Dispatchers.IO) {
+                        if (!keep) store.clear()
+                        else if (previous != null) store.save(previous.code, null)
+                        store.load()
+                    }
+                    if (!keep && code == previous?.code) code = ""
+                } catch (_: Exception) {
+                    notifyUser("更新配对信息失败")
+                } finally {
+                    storageBusy = false
+                }
+            }
+        }
 
         fun authorize() {
             when (mode) {
@@ -140,6 +178,7 @@ class MainActivity : ComponentActivity() {
                 .putString("host", address).putString("port", port).putBoolean("overlay", overlay).apply()
             val intent = Intent(this, SessionService::class.java).setAction(SessionService.CONNECT)
                 .putExtra("backend", modes[mode]).putExtra("code", code)
+                .putExtra("remember", rememberCode)
                 .putExtra("port", number).putExtra("overlay", overlay && canDraw)
             if (!passive) intent.putExtra("host", address)
             startForegroundService(intent)
@@ -168,13 +207,9 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     if (session.phase != Phase.IDLE) {
-                        SessionPanel(session)
+                        SessionPanel(session, overlay && canDraw, ::setOverlay)
                     } else if (extras) {
-                        Permissions(revision, overlay && canDraw, onOverlay = {
-                            if (it && !canDraw) settings(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, true)
-                            overlay = it
-                            prefs.edit().putBoolean("overlay", it).apply()
-                        }, onDone = { extras = false })
+                        Permissions(revision, overlay && canDraw, ::setOverlay) { extras = false }
                     } else {
                         Section("操控方式")
                         Card(Modifier.fillMaxWidth()) {
@@ -209,16 +244,28 @@ class MainActivity : ComponentActivity() {
                                 label = "配对码", singleLine = true,
                                 visualTransformation = PasswordVisualTransformation(),
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
-                            Hint("在 MCP 主机运行 node dist/index.js --pairing")
+                            if (code.isEmpty()) Hint("在 MCP 主机运行 node dist/index.js --pairing")
+                            else if (!Pairing.valid(code)) Hint("配对码需要 45 位，已输入 ${code.length} 位")
+                            SuperSwitch(checked = rememberCode, title = "记住配对码",
+                                onCheckedChange = ::changeSavedPair, enabled = !storageBusy,
+                                insideMargin = PaddingValues(horizontal = 3.dp, vertical = 12.dp))
+                            val trustedMode = saved?.trustedBackend
+                            if (trustedMode != null) {
+                                SuperArrow(title = "撤销信任", rightText = names.getOrNull(modes.indexOf(trustedMode)),
+                                    insideMargin = PaddingValues(horizontal = 3.dp, vertical = 8.dp),
+                                    onClick = { changeSavedPair(true) })
+                            }
                         }
                         if (session.message.isNotBlank()) Hint(session.message)
                         Spacer(Modifier.height(20.dp))
                         TextButton(when {
                             !ready -> "授权${names[mode]}"
+                            saved?.trusts(code, modes[mode]) == true && rememberCode ->
+                                if (passive) "监听并自动受控" else "连接并启动受控"
                             passive -> "开始监听"
                             else -> "连接"
                         }, onClick = { if (ready) connect() else authorize() },
-                            modifier = Modifier.fillMaxWidth(), enabled = !checking,
+                            modifier = Modifier.fillMaxWidth(), enabled = !checking && !storageBusy,
                             colors = ButtonDefaults.textButtonColorsPrimary())
                         Spacer(Modifier.height(18.dp))
                         Card(Modifier.fillMaxWidth()) {
@@ -231,26 +278,50 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun SessionPanel(session: SessionState) {
+    private fun SessionPanel(session: SessionState, overlay: Boolean, onOverlay: (Boolean) -> Unit) {
         val approval = session.phase == Phase.PAIRED
         val active = session.phase == Phase.ACTIVE
+        val paused = session.phase == Phase.PAUSED
+        var trust by rememberSaveable(session.id) { mutableStateOf(false) }
         Section(if (approval) "确认本次连接" else "当前连接")
         Card(Modifier.fillMaxWidth(), insideMargin = PaddingValues(20.dp)) {
             Text(session.peer, fontSize = 23.sp, fontWeight = FontWeight.Medium)
             Hint("${names[modes.indexOf(session.backend)]}   ·   TLS 指纹  ${session.fingerprint}")
             if (session.phase == Phase.LISTENING) LocalAddresses()
+            if (paused) Hint("操控和读屏已暂停，连接仍保留。")
             if (approval || active) {
                 Spacer(Modifier.height(20.dp))
                 Text("对方可以读取屏幕、截图、打开应用、点击和输入文字。", lineHeight = 25.sp)
                 Hint("息屏或断开连接后，本次授权结束。")
             }
         }
+        if (approval) {
+            Spacer(Modifier.height(14.dp))
+            Card(Modifier.fillMaxWidth()) {
+                SuperSwitch(checked = overlay, onCheckedChange = onOverlay, title = "悬浮控制条",
+                    summary = "随时暂停或断开，拖动可移位")
+                if (session.rememberCode) {
+                    SuperSwitch(checked = trust, onCheckedChange = { trust = it }, title = "信任此 Agent",
+                        summary = "下次以相同方式连接时自动启动受控")
+                }
+            }
+        }
         Spacer(Modifier.height(24.dp))
         if (approval) {
             TextButton("启动受控模式", onClick = {
                 startService(Intent(this, SessionService::class.java).setAction(SessionService.APPROVE)
+                    .putExtra("overlay", overlay).putExtra("trust", trust)
                     .putExtra("id", session.id))
                 moveTaskToBack(true)
+            }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.textButtonColorsPrimary())
+            Spacer(Modifier.height(12.dp))
+        }
+        if (active || paused) {
+            TextButton(if (paused) "继续操控" else "暂停操控", onClick = {
+                startService(Intent(this, SessionService::class.java)
+                    .setAction(if (paused) SessionService.RESUME else SessionService.PAUSE)
+                    .putExtra("id", session.id))
+                if (paused) moveTaskToBack(true)
             }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.textButtonColorsPrimary())
             Spacer(Modifier.height(12.dp))
         }
@@ -274,8 +345,8 @@ class MainActivity : ComponentActivity() {
                     if (!notifications && Build.VERSION.SDK_INT >= 33) launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
                     else settings(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                 })
-            SuperSwitch(checked = overlay, onCheckedChange = onOverlay, title = "悬浮停止按钮",
-                summary = "受控时显示，可拖动")
+            SuperSwitch(checked = overlay, onCheckedChange = onOverlay, title = "悬浮控制条",
+                summary = "暂停、继续或断开，拖动可移位")
         }
         Section("后台运行")
         Card(Modifier.fillMaxWidth()) {

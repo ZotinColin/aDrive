@@ -43,13 +43,14 @@ jobs:
           ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
           grep '<testsuite ' app/build/test-results/testDebugUnitTest/*.xml
           test -z "$(grep -l '<skipped' app/build/test-results/testDebugUnitTest/*.xml)"
-      - name: Build and verify debug APK
+      - name: Verify APK and collect tested binaries
         run: |
           mkdir -p dist
           cp app/build/outputs/apk/debug/app-debug.apk dist/aDrive-debug.apk
+          cp -R mcp/dist dist/mcp
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify dist/aDrive-debug.apk
           cd dist
-          sha256sum aDrive-debug.apk | tee SHA256SUMS
+          sha256sum aDrive-debug.apk mcp/*.js | tee SHA256SUMS
       - uses: actions/upload-artifact@v6
         with:
           name: aDrive-debug

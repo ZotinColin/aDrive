@@ -66,9 +66,9 @@ function text(message: string): CallToolResult {
 }
 
 export function createMcpServer(bridge: Bridge) {
-  const server = new McpServer({ name: "adrive", version: "0.1.0" });
+  const server = new McpServer({ name: "adrive", version: "0.1.2" });
   server.registerTool("adrive_status", {
-    description: "查看连接方向、地址、手机、授权状态和已开放的操作。仅 ready 状态允许操控。",
+    description: "查看连接方向、地址、手机、授权状态和支持的操作。仅 ready 时允许读屏和操控。paused 表示用户已暂停，只有用户能在手机上恢复。",
     annotations: { readOnlyHint: true },
   }, () => text(JSON.stringify(bridge.status())));
 
@@ -82,7 +82,7 @@ export function createMcpServer(bridge: Bridge) {
   ));
 
   server.registerTool("adrive_disconnect", {
-    description: "断开当前连接并结束授权。下次连接需在手机上重新确认。",
+    description: "断开当前连接并结束授权，暂停期间也可断开。下次连接需在手机上重新确认。",
     annotations: { readOnlyHint: false, destructiveHint: false },
   }, () => {
     bridge.disconnect();
