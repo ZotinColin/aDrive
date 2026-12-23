@@ -78,6 +78,9 @@ jobs:
           ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
           grep '<testsuite ' app/build/test-results/testDebugUnitTest/*.xml
           test -z "$(grep -l '<skipped' app/build/test-results/testDebugUnitTest/*.xml)"
+      - name: Show Android test failures
+        if: failure()
+        run: grep -h -A12 '<failure ' app/build/test-results/testDebugUnitTest/*.xml || true
       - name: Collect unsigned APK and standalone MCP package
         run: |
           version=$(node -p "require('./mcp/package.json').version")
