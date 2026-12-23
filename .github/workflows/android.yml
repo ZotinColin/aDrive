@@ -57,10 +57,19 @@ jobs:
           cache: npm
           cache-dependency-path: mcp/package-lock.json
       - uses: actions/setup-java@v5
+        id: java
         with:
           distribution: temurin
           java-version: 17
           cache: gradle
+      # A versionCode bump changes setup-java's exact key without changing dependencies.
+      - name: Reuse Gradle dependencies from the previous build
+        if: steps.java.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/.gradle/caches
+          key: ${{ steps.java.outputs.cache-primary-key }}
+          restore-keys: setup-java-Linux-x64-gradle-
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platforms;android-36 build-tools;35.0.0'
