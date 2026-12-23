@@ -16,8 +16,8 @@ npm test --prefix mcp
 
 [GitHub Actions 工作流](https://github.com/wlyzqm/aDrive/blob/main/.github/workflows/android.yml) 运行上述测试，生成 `aDrive-distribution` 构件。
 
-- Android 的 Release 构建输出为 `app/build/outputs/apk/release/app-release-unsigned.apk`。CI 检查对齐并以 `aDrive-unsigned.apk` 归档。发布时在本地用发布密钥签名，用 Android Build Tools 的 `apksigner verify` 验证签名，再命名为 `aDrive-0.1.3.apk`。发布校验值需按签名后的文件重新计算。
-- MCP 发布包 `aDrive-mcp-0.1.3.zip` 包含文档、许可证、编译结果、依赖清单和生产依赖。解压后入口为 `aDrive/mcp/dist/index.js`。在 `aDrive` 目录可用 `node mcp/dist/index.js --help` 检查入口。
+- Android 的 Release 构建输出为 `app/build/outputs/apk/release/app-release-unsigned.apk`。CI 检查对齐并以 `aDrive-unsigned.apk` 归档。发布时在本地用发布密钥签名，用 Android Build Tools 的 `apksigner verify` 验证签名，再命名为 `aDrive-0.1.4.apk`。发布校验值需按签名后的文件重新计算。
+- MCP 发布包 `aDrive-mcp-0.1.4.zip` 包含文档、许可证、编译结果、依赖清单和生产依赖。解压后入口为 `aDrive/mcp/dist/index.js`。在 `aDrive` 目录可用 `node mcp/dist/index.js --help` 检查入口。
 
 发布前同步 Android 的 `versionName` 和 `versionCode`，以及 MCP 的 `package.json`、锁文件和服务版本。发布密钥、主机身份文件和配对码均不得提交到仓库或打入分发包。
 
@@ -29,7 +29,7 @@ npm test --prefix mcp
 | --- | --- |
 | `mcp/src/index.ts`、`identity.ts`、`pairing.ts` | 命令行、持久身份、二维码及剪贴板 |
 | `mcp/src/tools.ts`、`bridge.ts` | MCP 工具与参数、TLS 会话和请求调度 |
-| `MainActivity.kt`、`AgentPanel.kt`、`PairStore.kt` | Compose 与 Miuix 界面、配对记录和信任 |
+| `MainActivity.kt`、`StartPanel.kt`、`AgentPanel.kt`、`DeviceSettings.kt`、`About.kt`、`PairStore.kt` | Compose 与 Miuix 界面、配对记录和信任 |
 | `SessionService.kt`、`PhoneLink.kt`、`ControlBar.kt` | Android 前台服务、连接状态和悬浮控制条 |
 | `control/` | 控件读取、特权命令、截图和坐标映射 |
 
@@ -45,6 +45,10 @@ TLS 内每行一条 UTF-8 JSON 消息。
 2. 手机获得本地确认或匹配已保存的信任后发送 `ready` 和 `capabilities`。此后 MCP 可发送带字符串 `id`、操作名 `op` 和参数 `args` 的 `request`。
 3. 手机用同一 `id` 返回 `result`。成功时包含 `ok: true`、`data` 和可选的 Base64 JPEG 字段 `image`，失败时包含 `ok: false` 与 `error`。
 4. 手机用 `paused` 和 `resumed` 通知状态变化。暂停期间保留心跳和在途响应，拒绝新操作。手机每 15 秒发送 `ping`，MCP 回复 `pong`。心跳超时 45 秒，单次操作超时 30 秒。断开时清除本次授权。
+
+## 界面验收
+
+修改界面时，GitHub Actions 在独立的云端 Android 14 模拟器上用临时签名副本测试启动、页签和空态跳转，截图保存到 `aDrive-ui`。该副本不参与发布。
 
 ## 真机验收
 

@@ -2,6 +2,12 @@
 
 先调用 `adrive_status`。当 `state` 为 `ready` 时，按 `capabilities` 列出的能力一次执行一条操作。`disconnected` 表示没有手机连接，`awaiting_confirmation` 表示等待手机确认，`paused` 表示用户已暂停。只有手机端能恢复操控。
 
+## 纯文本模型
+
+在手机「设置」选择无障碍并授权。连接后，调用 `adrive_inspect({"compact":true})` 获取控件文字、描述、资源 ID、交互属性及可见区域中心坐标。例如，若目标控件返回 `{"text":"搜索","clickable":true,"x":300,"y":124}`，可调用 `adrive_tap({"x":300,"y":124})`，然后再读一次控件确认结果。使用原屏坐标时省略 `frame`。纯文本模型可以省略截图和 `captureAfterMs`。
+
+未启用 `compact` 时仍返回原始字段和边界。Shizuku 和 Root 只提供前台窗口信息。游戏、自绘画布等界面可能没有可用控件，此时无法靠控件文字定位，请勿猜测坐标。
+
 ## 截图定位
 
 1. 调用 `adrive_screenshot`，传入 `{"width":420}`。返回内容包含 JPEG、原屏尺寸、输出尺寸、裁剪原点和本次截图的 `frame`。
@@ -25,7 +31,7 @@
 | `adrive_inspect` | 无障碍模式从当前窗口最多检查 320 个节点，返回筛选后的控件。Shizuku 和 Root 返回前台窗口信息 |
 | `adrive_tap` | `x,y`，可选 `frame` 和 `durationMs`。按住 1–5000 毫秒，默认 60 毫秒 |
 | `adrive_swipe` | `x,y,toX,toY`，可选 `frame` 和 `durationMs`。滑动 50–5000 毫秒，默认 350 毫秒 |
-| `adrive_text` | 先聚焦输入框，再传 `text`，长度 1–1024。输入行为随[操控方式](usage.md#首页与权限)变化 |
+| `adrive_text` | 先聚焦输入框，再传 `text`，长度 1–1024。输入行为随[操控方式](usage.md#设置与权限)变化 |
 | `adrive_key` | `key` 可取 `back`、`home`、`recents`、`enter`、`delete` |
 | `adrive_launch` | 传入 Android 应用包名 `packageName`，打开其桌面启动入口 |
 | `adrive_disconnect` | 结束当前会话，暂停期间也可用 |

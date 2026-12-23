@@ -12,10 +12,26 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      test-ui: ${{ steps.changes.outputs.ui }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Select UI smoke runs
+        id: changes
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          # For a multi-commit push outside the shallow checkout, run the check once.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] ||
+             ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null ||
+             ! git diff --quiet "$BEFORE" HEAD -- app/src/main/res app/src/main/AndroidManifest.xml \
+               ':(glob)app/src/main/java/io/github/wlyzqm/adrive/*.kt' app/build.gradle.kts \
+               .github/workflows/android.yml .github/scripts; then
+            echo 'ui=true' >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-node@v6
         with:
           node-version: 22
@@ -61,4 +77,51 @@ jobs:
           name: aDrive-distribution
           path: dist/
           if-no-files-found: error
+          compression-level: 0
+
+  ui:
+    needs: build
+    if: needs.build.outputs.test-ui == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ANDROID_SERIAL: emulator-5554
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v6
+        with:
+          name: aDrive-distribution
+          path: dist/
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools emulator build-tools;35.0.0 system-images;android-34;google_apis;x86_64'
+      - name: Sign a temporary copy for the emulator
+        run: |
+          keytool -genkeypair -keystore "$RUNNER_TEMP/ui.p12" -alias ui -storepass android -keypass android \
+            -keyalg RSA -keysize 2048 -validity 1 -dname 'CN=aDrive UI Test'
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign --ks "$RUNNER_TEMP/ui.p12" \
+            --ks-pass pass:android --out "$RUNNER_TEMP/ui.apk" dist/aDrive-unsigned.apk
+      - name: Check first launch and navigation on Android 14
+        shell: bash
+        run: |
+          sudo chown "$(id -u)" /dev/kvm
+          avdmanager create avd -n adrive -k 'system-images;android-34;google_apis;x86_64' -d pixel <<< no
+          adb start-server
+          "$ANDROID_HOME/emulator/emulator" -avd adrive -port 5554 -accel on -gpu swiftshader \
+            -no-window -no-audio -no-snapshot -no-boot-anim -cores 2 -memory 2048 &
+          trap 'adb emu kill || true' EXIT
+          timeout 240 bash -ec 'adb wait-for-device; until [[ $(adb shell getprop sys.boot_completed) == 1 ]]; do sleep 2; done'
+          adb shell wm size 720x1560
+          adb shell wm density 280
+          adb shell wm dismiss-keyguard
+          adb install "$RUNNER_TEMP/ui.apk"
+          python3 .github/scripts/check-ui.py
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: aDrive-ui
+          path: ui/*.png
+          retention-days: 7
           compression-level: 0

@@ -143,6 +143,51 @@ test("手机主动连接，校验身份、手机确认、截图、暂停与恢�
   assert.equal((await call("key", { key: "home" })).isError, true);
 });
 
+test("精简读屏只在 MCP 处理，保留原始模式并按屏幕内可见区域定位", { timeout: 15_000 }, async t => {
+  const { call, phone } = await fixture(t, "listen");
+  const { send, read, hello } = await phone();
+  send(hello);
+  assert.equal((await read()).type, "paired");
+  send({ type: "ready", capabilities: ["inspect"] });
+  send({ type: "ping" });
+  assert.equal((await read()).type, "pong");
+
+  async function inspect(args, data) {
+    const pending = call("inspect", args);
+    const request = await read();
+    assert.equal(request.op, "inspect");
+    assert.deepEqual(request.args, {});
+    send({ type: "result", id: request.id, ok: true, data });
+    const result = await pending;
+    assert.equal(result.content.length, 1);
+    assert.equal(result.content[0].type, "text");
+    return JSON.parse(result.content[0].text);
+  }
+
+  const screen = { screenWidth: 1080, screenHeight: 2400 };
+  const window = { ...screen, packageName: "com.example.app", truncated: true };
+  const data = { ...window, nodes: [
+    { text: " 搜索 ", description: "", id: "search", class: "Button", clickable: true, editable: false, bounds: [-50, -40, 80, 31] },
+    { description: "输入", editable: true, focused: true, bounds: [1079, 2399, 1100, 2500] },
+    { scrollable: true, bounds: [0, 100, 1080, 1800] },
+    { text: "屏幕外", bounds: [1080, 0, 1200, 80] },
+    { text: "空区域", bounds: [0, 10, 200, 10] },
+    { text: "无效", bounds: [0, 0, null, 40] },
+    { text: " ", clickable: false, bounds: [1, 1, 20, 20] },
+  ] };
+  assert.deepEqual(await inspect({}, data), data);
+  assert.deepEqual(await inspect({ compact: false }, data), data);
+  assert.deepEqual(await inspect({ compact: true }, data), { ...window, nodes: [
+    { text: "搜索", id: "search", clickable: true, x: 40, y: 15 },
+    { description: "输入", editable: true, focused: true, x: 1079, y: 2399 },
+    { scrollable: true, x: 540, y: 950 },
+  ] });
+  const focusOnly = await inspect({ compact: true }, { ...screen, focus: "mCurrentFocus=App" });
+  assert.equal(focusOnly.focus, "mCurrentFocus=App");
+  assert.match(focusOnly.hint, /无障碍/);
+  assert.equal(focusOnly.nodes, undefined);
+});
+
 test("手机被动监听，MCP 发起 TCP、提供 TLS 证书并主动断开", { timeout: 15_000 }, async t => {
   const { call, phone, status } = await fixture(t, "connect");
   const { hello, send, read, socket } = await phone();

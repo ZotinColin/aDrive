@@ -4,10 +4,10 @@
 
 ## 下载安装
 
-从 [GitHub Releases](https://github.com/wlyzqm/aDrive/releases/latest) 下载 0.1.3 的两个文件。
+从 [GitHub Releases](https://github.com/wlyzqm/aDrive/releases/latest) 下载 0.1.4 的两个文件。
 
-- **手机** · 在 Android 11 及以上设备安装 `aDrive-0.1.3.apk`。从调试版首次切换到正式版需先卸载旧版，手机端保存的配对和信任会一并清除。
-- **Agent 主机** · 安装 Node.js 22 或更高版本，解压 `aDrive-mcp-0.1.3.zip`，进入 `aDrive` 目录。压缩包已含运行依赖。
+- **手机** · 在 Android 11 及以上设备安装 `aDrive-0.1.4.apk`。从调试版首次切换到正式版需先卸载旧版，手机端保存的配对和信任会一并清除。
+- **Agent 主机** · 安装 Node.js 22 或更高版本，解压 `aDrive-mcp-0.1.4.zip`，进入 `aDrive` 目录。压缩包已含运行依赖。
 
 ## 快速连接
 
@@ -20,9 +20,9 @@ args = ["/path/to/aDrive/mcp/dist/index.js", "--listen", "192.168.1.20", "--port
 ```
 
 1. 在主机的 `aDrive` 目录运行 `node mcp/dist/index.js --qr`。请勿分享二维码或配对码。
-2. 手机在「首页」选择操控方式并授权，到「Agent」点「扫码配对」，扫码后点「保存并使用」。
-3. 在「连接」选择「手机主动连接」，填入同一地址和端口，点「连接」。核对对端后点「启动受控模式」。
-4. 让 Agent 调用 `adrive_status`，状态为 `ready` 即可操作。手机端可以随时暂停或断开，息屏会结束会话。
+2. 手机到「设置」选择操控方式并授权。纯文本模型建议选择无障碍。
+3. 在「Agent」扫码配对，填写连接名称，选择「手机主动连接」，填入同一地址和端口，点「保存并连接」。核对对端后点「启动受控」。
+4. 让 Agent 调用 `adrive_status`，状态为 `ready` 即可操作。以后在「开始」点大开关即可重连或断开。
 
 ## 文档
 

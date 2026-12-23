@@ -96,13 +96,14 @@ class SessionService : Service() {
         val rememberCode = intent.getBooleanExtra("remember", false)
         val overlay = intent.getBooleanExtra("overlay", false)
         val name = intent.getStringExtra("name").orEmpty()
-        pendingPair = if (rememberCode) SavedPair(code, null, name, address, port, host == null) else null
+        val pair = SavedPair(code, name = name, host = address, port = port, passive = host == null)
+        pendingPair = pair.takeIf { rememberCode }
         val connection = PhoneLink(host, port, pairing, backend, Build.MODEL)
         link = connection
         val initial = SessionState(
             if (host == null) Phase.LISTENING else Phase.DIALING,
             host?.let { "$it:$port" } ?: "端口 $port",
-            pairing.fingerprint, backend, agent = name, rememberCode = rememberCode, id = System.nanoTime()
+            pairing.fingerprint, backend, agent = pair.label, rememberCode = rememberCode, id = System.nanoTime()
         )
         try {
             publish(initial)
@@ -116,7 +117,7 @@ class SessionService : Service() {
                     onPaired = { peer ->
                         launch(Dispatchers.Main) {
                             val trusted = rememberCode && withContext(Dispatchers.IO) {
-                                PairStore(applicationContext).all().any { it.trusts(code, backend) }
+                                PairStore(applicationContext).all().any { it.trusts(code) }
                             }
                             if (link === connection) {
                                 publish(initial.copy(phase = Phase.PAIRED, peer = peer, trusted = trusted))
@@ -160,13 +161,6 @@ class SessionService : Service() {
                 }
                 val pair = pendingPair
                 pendingPair = null
-                if (pair != null) {
-                    withContext(Dispatchers.IO) {
-                        val grant = if (trust && !paired.trusted) paired.backend else null
-                        PairStore(applicationContext).save(pair, approvedBackend = grant)
-                    }
-                    if (link !== connection) return@launch
-                }
                 if (overlay && Settings.canDrawOverlays(this@SessionService)) {
                     bar = ControlBar(this@SessionService, ::toggle) { end("已停止") }.also { it.show() }
                 }
@@ -175,7 +169,10 @@ class SessionService : Service() {
                 // Let the pairing activity leave the foreground before the first capture.
                 delay(350)
                 if (link !== connection) return@launch
-                withContext(Dispatchers.IO) { connection.approve(control.capabilities, control::execute) }
+                withContext(Dispatchers.IO) {
+                    connection.approve(control.capabilities, control::execute)
+                    if (pair != null) PairStore(applicationContext).connected(pair, trust)
+                }
                 if (link !== connection) return@launch
                 publish(paired.copy(phase = Phase.ACTIVE))
             } catch (e: Exception) {
