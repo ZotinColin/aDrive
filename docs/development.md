@@ -16,7 +16,9 @@ npm test --prefix mcp
 
 ## 进程与代码入口
 
-`adrive start` 启动后台 Bridge，`adrive bridge` 在前台运行。每个 Agent 启动一个 `adrive mcp` 进程，通过本机 IPC 接入同一身份目录的 Bridge。默认在服务缺席时自动启动，`--no-start` 可禁止自动启动。`direct` 供测试在同一进程运行 MCP 和 Bridge。
+每个 Agent 加载 `adrive mcp` 时通过本机 IPC 复用同一身份目录的 Bridge，缺席时自动启动。`--no-start` 可禁止自动启动。最后一个客户端退出时立即释放控制权，默认无客户端 30 秒后停止 Bridge，期间再次接入可复用。`mcp --idle-seconds` 可设 1–86400 秒或 0（常驻），以启动 Bridge 的首个客户端配置为准。
+
+`adrive start` 启动常驻后台进程，`adrive pair` 单独启动的进程在无客户端 300 秒后退出。`adrive bridge` 前台运行，Linux 可选 `adrive install` 交由 systemd 托管。`direct` 供测试在同一进程运行 MCP 和 Bridge。
 
 Bridge 独立维护手机连接，只有 stdio 进程加载 MCP SDK。默认身份目录为 `~/.adrive`，测试用 `--state-dir` 指定临时目录。Unix 使用私有目录中的套接字，Windows 使用命名管道和每次启动生成的凭据。每条 IPC 连接对应一个独立客户端。
 

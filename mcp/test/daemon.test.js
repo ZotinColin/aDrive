@@ -95,3 +95,56 @@ test("two stdio agents share one Bridge and receive short-lived QR and text invi
   await freePort(port);
   stopped = true;
 });
+
+test("auto-started Bridge idles only after the last stdio agent leaves", { timeout: 45_000 }, async t => {
+  const { setTimeout: sleep } = await import("node:timers/promises");
+  const dir = await mkdtemp(join(tmpdir(), "adrive idle-"));
+  const args = ["dist/index.js", "--state-dir", dir];
+  const cli = command => JSON.parse(execFileSync(process.execPath, [...args, command],
+    { encoding: "utf8", windowsHide: true, timeout: 10_000 }));
+  const clients = [];
+  async function attach(...options) {
+    const client = new Client({ name: "idle-" + clients.length, version: "2" });
+    clients.push(client);
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [...args, "mcp", ...options] }));
+    return client;
+  }
+  t.after(async () => {
+    await Promise.allSettled(clients.map(client => client.close()));
+    try { cli("stop"); }
+    finally { await rm(dir, { recursive: true, force: true, maxRetries: 3 }); }
+  });
+
+  // Neither client calls a tool. Registration must happen during stdio startup.
+  const port = await freePort();
+  const first = await attach("--idle-seconds", "3", "--listen", host, "--port", String(port));
+  const { pid, idleSeconds, clients: count } = cli("status");
+  assert.ok(Number.isSafeInteger(pid) && pid > 0);
+  assert.equal(idleSeconds, 3);
+  assert.equal(count, 1);
+  function check(expected) {
+    const status = cli("status");
+    assert.equal(status.pid, pid);
+    assert.equal(status.clients, expected);
+  }
+  const second = await attach("--no-start");
+  check(2);
+  await first.close();
+  await sleep(3400);
+  check(1);
+
+  await second.close();
+  check(0);
+  const returning = await attach("--no-start");
+  check(1);
+  await sleep(3400);
+  check(1);
+  await returning.close();
+
+  // A status probe midway through the grace period must not restart the clock.
+  await sleep(1400);
+  check(0);
+  await sleep(2100);
+  assert.equal(cli("status").state, "stopped");
+  await freePort(port);
+});

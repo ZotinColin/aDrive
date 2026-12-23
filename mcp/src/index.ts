@@ -8,11 +8,11 @@ import { configuration, explicit, saveConfig, version, type Config, type Options
 import { dial, hostIpc, prepareDir, Remote } from "./ipc.js";
 
 const help = `aDrive ${version} · Node.js 22+
-adrive start [--listen HOST | --connect PHONE] [--port 7878] [--name NAME]
+adrive start [--listen HOST | --connect PHONE] [--port 7878] [--name NAME]  手动常驻
 adrive pair [--copy | --text]       显示或复制一次性邀请
 adrive install                      Linux systemd 常驻服务
 adrive status | stop                本机 Bridge 状态或停止
-adrive mcp [--no-start]             stdio 接入共享 Bridge（默认）
+adrive mcp [--no-start] [--idle-seconds 30]   默认随 MCP 启停，0 为常驻
 adrive bridge                       前台运行 Bridge，适合系统服务
 公共参数 --state-dir DIR（默认 ~/.adrive）、--advertise HOST（扫码所用地址）
 手机主动连接对应 --listen，手机被动连接对应 --connect。更改参数前先停止旧 Bridge。
@@ -32,9 +32,10 @@ async function startBridge(dir: string, config: Config, save: boolean) {
   }
 }
 
-async function spawnBridge(dir: string, config: Config) {
+async function spawnBridge(dir: string, config: Config, idleSeconds: number) {
   const args = ["--max-old-space-size=96", "--max-semi-space-size=2", fileURLToPath(import.meta.url),
-    "bridge", "--state-dir", dir, "--" + config.mode, config.host, "--port", String(config.port), "--name", config.name];
+    "bridge", "--idle-seconds", String(idleSeconds), "--state-dir", dir,
+    "--" + config.mode, config.host, "--port", String(config.port), "--name", config.name];
   if (config.advertise) args.push("--advertise", config.advertise);
   // Wait for actual bind success. No terminal window, inherited stdio, or pid polling.
   const child = spawn(process.execPath, args, {
@@ -57,18 +58,18 @@ async function spawnBridge(dir: string, config: Config) {
   }
 }
 
-async function ensure(dir: string, options: Options, autoStart: boolean) {
+async function ensure(dir: string, options: Options, autoStart: boolean, idleSeconds: number) {
   const config = await configuration(dir, options);
   const probe = async () => {
     const channel = await dial(dir);
-    try { return await channel.call<Config & {version: string}>("status"); }
+    try { return await channel.call<Config & {version: string; idleSeconds: number}>("status"); }
     finally { channel.socket.destroy(); }
   };
   let running;
   try { running = await probe(); }
   catch (e) {
     if (!autoStart) throw new Error("Bridge 未运行，请先启动系统服务。");
-    try { await spawnBridge(dir, config); }
+    try { await spawnBridge(dir, config, idleSeconds); }
     catch (error) {
       // Another Agent may have started the shared process concurrently.
       running = await probe().catch(() => { throw error; });
@@ -101,6 +102,7 @@ async function main() {
       listen: { type: "string" }, connect: { type: "string" }, port: { type: "string" },
       name: { type: "string" }, advertise: { type: "string" },
       "state-dir": { type: "string", default: join(homedir(), ".adrive") },
+      "idle-seconds": { type: "string" },
       "no-start": { type: "boolean" }, text: { type: "boolean" },
       pairing: { type: "boolean" }, qr: { type: "boolean" }, copy: { type: "boolean" },
       help: { type: "boolean", short: "h" },
@@ -109,6 +111,11 @@ async function main() {
   if (values.help) return console.log(help);
   const command = positionals[0] ?? "mcp";
   const dir = resolve(values["state-dir"]);
+  const idleSeconds = Number(values["idle-seconds"] ?? (command === "mcp" ? 30 : command === "pair" ? 300 : 0));
+  if (!Number.isInteger(idleSeconds) || idleSeconds < 0 || idleSeconds > 86400 ||
+      (values["idle-seconds"] !== undefined && command !== "mcp" && command !== "bridge")) {
+    throw new Error("--idle-seconds 适用于 mcp 和 bridge，范围为 0–86400 秒。");
+  }
   if (positionals.length > 1 || !["bridge", "mcp", "direct", "pair", "start", "install", "stop", "status"].includes(command)) {
     throw new Error(help);
   }
@@ -128,7 +135,7 @@ async function main() {
   }
   if (command === "bridge") {
     const config = await configuration(dir, values);
-    await hostIpc(dir, () => startBridge(dir, config, true));
+    await hostIpc(dir, () => startBridge(dir, config, true), idleSeconds);
     process.send?.({ ready: true });
     return;
   }
@@ -143,9 +150,16 @@ async function main() {
     finally { channel.socket.destroy(); }
     return;
   }
-  const status = await ensure(dir, values, !values["no-start"]);
-  if (command === "start") return console.log(JSON.stringify(status));
-  const client = new Remote(dir);
+  const status = await ensure(dir, values, !values["no-start"], idleSeconds);
+  if (command === "start") {
+    if (status.idleSeconds) {
+      const channel = await dial(dir);
+      try { await channel.call("persist"); }
+      finally { channel.socket.destroy(); }
+    }
+    return console.log(JSON.stringify({ ...status, idleSeconds: 0 }));
+  }
+  const client = new Remote(dir, command === "mcp");
   if (command === "pair") {
     try {
       const { invitation, copyPairingCode, terminalQr } = await import("./pairing.js");
@@ -154,7 +168,10 @@ async function main() {
     } finally { client.close(); }
     return;
   }
-  return stdio(client);
+  // Keep a lease even when the Agent has not issued its first tool call yet.
+  await client.attach();
+  try { return await stdio(client); }
+  catch (e) { client.close(); throw e; }
 }
 
 main().catch(error => {

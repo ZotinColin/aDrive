@@ -47,7 +47,14 @@ function read(socket: Socket, max: number, receive: (packet: Packet) => void) {
   });
 }
 
-function serve(socket: Socket, client: BridgeClient, auth: string | undefined, stop: () => void) {
+interface Lifetime {
+  attach(socket: Socket): void;
+  persistent(): void;
+  status(): { idleSeconds: number; clients: number };
+  stop(): void;
+}
+
+function serve(socket: Socket, client: BridgeClient, auth: string | undefined, lifetime: Lifetime) {
   const controller = new AbortController();
   socket.once("close", () => {
     controller.abort();
@@ -60,7 +67,9 @@ function serve(socket: Socket, client: BridgeClient, auth: string | undefined, s
     try {
       let value: unknown;
       switch (p.method) {
-        case "status": value = { ...await client.status(), version, pid: process.pid }; break;
+        case "attach": lifetime.attach(socket); break;
+        case "persist": lifetime.persistent(); break;
+        case "status": value = { ...await client.status(), ...lifetime.status(), version, pid: process.pid }; break;
         case "invite": value = await client.invite(); break;
         case "control": value = await client.requestControl(); break;
         case "release": await client.disconnect(); break;
@@ -69,7 +78,7 @@ function serve(socket: Socket, client: BridgeClient, auth: string | undefined, s
           value = await client.request(p.op, p.args, controller.signal);
           break;
         case "stop":
-          socket.end(JSON.stringify({ id: p.id }) + "\n", stop);
+          socket.end(JSON.stringify({ id: p.id }) + "\n", lifetime.stop);
           return;
         default: throw new Error("未知请求");
       }
@@ -83,12 +92,36 @@ function serve(socket: Socket, client: BridgeClient, auth: string | undefined, s
   read(socket, 64 * 1024, packet => void call(packet));
 }
 
-export async function hostIpc(dir: string, init: () => Promise<Bridge>) {
+export async function hostIpc(dir: string, init: () => Promise<Bridge>, idleSeconds: number) {
   const path = pathFor(dir);
   const auth = windows ? randomBytes(32).toString("hex") : undefined;
   const peers = new Set<Socket>();
   let bridge: Bridge | undefined;
   let stopping = false;
+  // Only authenticated MCP transports count. Status probes, phone heartbeats
+  // and a pending approval must never keep an unattended Bridge alive.
+  const clients = new Set<Socket>();
+  let idle: NodeJS.Timeout | undefined;
+  function scheduleExit() {
+    if (!stopping && idleSeconds && !clients.size) {
+      clearTimeout(idle);
+      idle = setTimeout(stop, idleSeconds * 1000);
+    }
+  }
+  const lifetime: Lifetime = {
+    attach(socket) {
+      if (clients.has(socket)) return;
+      clearTimeout(idle);
+      clients.add(socket);
+      socket.once("close", () => {
+        clients.delete(socket);
+        scheduleExit();
+      });
+    },
+    persistent() { clearTimeout(idle); idleSeconds = 0; },
+    status: () => ({ idleSeconds, clients: clients.size }),
+    stop,
+  };
   const server = createServer({ pauseOnConnect: true }, socket => {
     peers.add(socket);
     socket.on("error", () => socket.destroy());
@@ -96,12 +129,13 @@ export async function hostIpc(dir: string, init: () => Promise<Bridge>) {
     if (bridge) attach(socket, bridge);
   });
   function attach(socket: Socket, active: Bridge) {
-    serve(socket, active.client(), auth, stop);
+    serve(socket, active.client(), auth, lifetime);
     socket.resume();
   }
   function stop() {
     if (stopping) return;
     stopping = true;
+    clearTimeout(idle);
     server.close();
     for (const peer of peers) peer.destroy();
     bridge?.stop();
@@ -126,6 +160,7 @@ export async function hostIpc(dir: string, init: () => Promise<Bridge>) {
     if (auth) await writeFile(join(dir, "bridge.auth"), auth, { mode: 0o600 });
     else await chmod(path, 0o600);
     bridge = await init();
+    scheduleExit();
     for (const peer of peers) attach(peer, bridge);
     process.once("SIGTERM", stop);
     process.once("SIGINT", stop);
@@ -184,12 +219,14 @@ export async function dial(dir: string) {
 export class Remote implements BridgeClient {
   private connecting?: Promise<Channel>;
   private closed = false;
-  constructor(private dir: string) {}
+  constructor(private dir: string, private mcp: boolean) {}
+  async attach() { await this.connection(); }
   private async connection() {
     if (this.closed) throw new Error("客户端已关闭");
     if (!this.connecting) {
-      this.connecting = dial(this.dir).then(connection => {
+      this.connecting = dial(this.dir).then(async connection => {
         connection.socket.once("close", () => { this.connecting = undefined; });
+        if (this.mcp) await connection.call("attach");
         return connection;
       }).catch(() => {
         this.connecting = undefined;
