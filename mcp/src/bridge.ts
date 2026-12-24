@@ -23,8 +23,10 @@ const rootStatus = z.enum(["off", "pending", "granted", "denied"]);
 const screenOps = new Set(["screenshot", "inspect", "tap", "swipe", "key", "text", "launch"]);
 // Both MCP and local IPC accept token arrays only. Android validates the full command catalog.
 export const commandArgs = z.strictObject({
-  argv: z.array(z.string().min(1).max(255).regex(/^[a-zA-Z0-9_./:-]+$/)).min(1).max(12),
-  privilege: z.enum(["shell", "root"]).default("shell"),
+  argv: z.array(z.string().min(1).max(255).regex(/^[a-zA-Z0-9_./:-]+$/)).min(1).max(12)
+    .describe('按 docs/commands.md 逐项传参，如 ["dumpsys","battery"]。支持 id、uptime、df、wm、指定 getprop、dumpsys 和 pm 查询。禁止脚本或拼接。'),
+  privilege: z.enum(["shell", "root"]).default("shell")
+    .describe("默认 shell。强行停止或预编译第三方应用需要 root，首次授权仅本次受控有效。"),
 });
 const result = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(true), data: z.record(z.string(), z.unknown()), image: z.string().optional() }),

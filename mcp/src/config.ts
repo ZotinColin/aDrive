@@ -4,7 +4,7 @@ import { hostname, networkInterfaces } from "node:os";
 import { join } from "node:path";
 import type { Endpoint } from "./bridge.js";
 
-export const version = "0.3.0";
+export const version = "0.3.1";
 export interface Config extends Endpoint {
   name: string;
   advertise: string;

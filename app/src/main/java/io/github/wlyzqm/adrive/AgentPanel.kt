@@ -72,7 +72,7 @@ internal fun AgentPanel(
             Section(session.phase.label)
             Card(Modifier.fillMaxWidth()) {
                 BasicComponent(title = session.agent, summary = session.peer, rightActions = {
-                    if (session.phase == Phase.ACTIVE || session.phase == Phase.PAUSED) {
+                    if (session.rootState != "pending" && (session.phase == Phase.ACTIVE || session.phase == Phase.PAUSED)) {
                         val paused = session.phase == Phase.PAUSED
                         TextButton(if (paused) "继续" else "暂停", {
                             onCommand(if (paused) SessionService.RESUME else SessionService.PAUSE)

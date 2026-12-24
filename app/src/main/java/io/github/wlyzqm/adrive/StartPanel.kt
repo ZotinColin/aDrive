@@ -36,7 +36,7 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 @Composable
 internal fun StartPanel(
     modifier: Modifier, last: SavedPair?, session: SessionState, busy: Boolean,
-    onRevokeRoot: () -> Unit, onToggle: () -> Unit
+    onReviewRoot: () -> Unit, onRevokeRoot: () -> Unit, onToggle: () -> Unit
 ) {
     val idle = session.phase == Phase.IDLE
     val waiting = session.phase == Phase.DIALING || session.phase == Phase.LISTENING
@@ -103,7 +103,13 @@ internal fun StartPanel(
             else -> ""
         }
         if (hint.isNotEmpty()) Text(hint, color = colors.onBackgroundVariant, fontSize = 14.sp, textAlign = TextAlign.Center)
-        if (session.rootState == "granted") {
+        if (session.rootState == "pending") {
+            Card(Modifier.fillMaxWidth()) {
+                BasicComponent(title = "高级 Root 命令申请", rightActions = {
+                    TextButton("查看申请", onReviewRoot, colors = ButtonDefaults.textButtonColorsPrimary())
+                })
+            }
+        } else if (session.rootState == "granted") {
             Card(Modifier.fillMaxWidth()) {
                 BasicComponent(title = "本次 Root 高级命令已开启", rightActions = {
                     TextButton("收回", onRevokeRoot, colors = stopColors())

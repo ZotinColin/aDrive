@@ -26,11 +26,15 @@
 
 未启用 `compact` 时仍返回原始字段和边界。Shizuku 和 Root 只提供前台窗口信息。游戏、自绘画布等界面可能没有可用控件，此时无法靠控件文字定位，请勿猜测坐标。
 
+## 启动应用
+
+使用 `adrive_launch({"packageName":"com.example.app","captureAfterMs":900})`。只需 `launch` 能力，不依赖设备命令。手机根据包名查找桌面入口，Agent 无需指定组件。失败时先用 `adrive_inspect` 或截图确认前台应用，再核对包名和当前用户下的安装、启用状态。无需为此申请 Root。
+
 ## 设备命令
 
 `capabilities` 含 `command` 时，可用 `adrive_command({"argv":["dumpsys","battery"]})` 查询电池状态。完整参数和示例见[设备命令清单](commands.md)。
 
-`root_command` 表示手机支持二次验证。仅在用户明确要求时传入 `privilege: "root"`。返回 `awaiting_root` 表示命令尚未执行。验证期间可查询状态或释放控制权。确认 `state=ready` 且 `rootState=granted` 后，再次调用工具执行命令。若为 `denied`，请勿重试。
+`root_command` 表示手机支持二次验证。仅在用户明确要求时传入 `privilege: "root"`。返回 `awaiting_root` 表示命令尚未执行，请用户点手机悬浮条上的盾牌或授权通知。验证期间可查询状态或释放控制权。确认 `state=ready` 且 `rootState=granted` 后，再次调用工具执行命令。若为 `denied`，请勿重试。
 
 ## 截图定位
 
@@ -49,7 +53,7 @@
 
 | 工具 | 参数与结果 |
 | --- | --- |
-| `adrive_status` | 查看连接方向、地址、设备、操控方式和可用能力。支持高级命令时，仅控制者在 `ready` 或 `paused` 下可见 `rootState` |
+| `adrive_status` | 查看连接、设备、操控方式、可用能力和版本。`mcpVersion` 为当前 MCP 版本，`version` 为所连 Bridge 版本。支持高级命令时，仅控制者在 `ready` 或 `paused` 下可见 `rootState` |
 | `adrive_pairing` | `format` 默认 `qr`，返回 PNG 二维码。`text` 返回 JSON 邀请，`help` 仅显示步骤 |
 | `adrive_request_control` | 申请控制并立即返回当前状态。收到 `ready` 后才能读屏或操作 |
 | `adrive_disconnect` | 取消本客户端的申请或释放控制权，暂停期间也可用 |

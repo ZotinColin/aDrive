@@ -53,8 +53,8 @@ internal fun DeviceSettings(
         }, enabled = editable || ready, onClick = if (editable && (!ready || mode == 0)) onAuthorize else null)
         if (mode != 0) {
             SuperSwitch(checked = commands, onCheckedChange = onCommands, title = "允许设备命令",
-                summary = if (mode == 2) "限定设备诊断和应用管理。高级 Root 命令另需在手机上验证身份"
-                    else "仅允许指定的设备诊断和应用管理命令",
+                summary = if (mode == 2) "普通查询免确认。高级 Root 命令每次受控验证一次"
+                    else "受控期间可直接查询设备和应用信息",
                 enabled = editable)
         }
     }
@@ -70,7 +70,7 @@ internal fun DeviceSettings(
     Section("权限与提醒")
     Card(Modifier.fillMaxWidth()) {
         SuperSwitch(checked = overlay, onCheckedChange = onOverlay, title = "悬浮控制条",
-            summary = "暂停、继续或断开连接", enabled = editable)
+            summary = if (mode == 2 && commands) "暂停、断开，点盾牌查看 Root 申请" else "暂停、继续或断开连接", enabled = editable)
         SuperArrow(title = "常驻通知", summary = "接收操控申请，随时暂停或断开",
             rightText = if (notifications) "已开启" else "未开启", onClick = {
             if (!notifications && Build.VERSION.SDK_INT >= 33) launcher.launch(Manifest.permission.POST_NOTIFICATIONS)

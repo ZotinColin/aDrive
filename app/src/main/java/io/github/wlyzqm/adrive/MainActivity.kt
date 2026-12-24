@@ -240,7 +240,9 @@ class MainActivity : ComponentActivity() {
             horizontalAlignment = Alignment.CenterHorizontally) {
             val body = Modifier.weight(1f).widthIn(max = 580.dp).fillMaxWidth()
             if (current == Page.START) {
-                StartPanel(body, last, session, busy || checking, onRevokeRoot = { rootAction(SessionService.ROOT_REVOKE) }) {
+                StartPanel(body, last, session, busy || checking,
+                    onReviewRoot = { startActivity(RootApprovalActivity.review(this@MainActivity, session)) },
+                    onRevokeRoot = { rootAction(SessionService.ROOT_REVOKE) }) {
                     when {
                         !idle -> command(SessionService.STOP)
                         last != null -> connect(last, true, 0L)
@@ -297,11 +299,6 @@ class MainActivity : ComponentActivity() {
                     .putExtra("overlay", overlay && canDraw).putExtra("trust", trust).putExtra("id", session.id))
                 moveTaskToBack(true)
             })
-        }
-        if (session.rootState == "pending") {
-            key(session.id, session.rootRequest) {
-                RootApproval(this, session, resumed, ::rootAction)
-            }
         }
     }
 }

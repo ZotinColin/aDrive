@@ -56,14 +56,20 @@ Android 代码位于 `app/src/main/java/io/github/wlyzqm/adrive/`。新增操作
 
 维护操作由 `ControlEngine` 核验目标是否为可维护的第三方应用。普通命令要求 UID 2000，高级命令要求 UID 0。`DeviceRunner` 合并标准输出和错误输出，最多保留 32 KiB，执行限时 15 秒。
 
+## 启动应用与授权窗
+
+`launch` 独立于设备命令。对 Shizuku 和 Root，手机按包名查找 MAIN/LAUNCHER 入口，不要求入口声明 DEFAULT。优先显式启动同包、已启用且已导出的入口，未解析时才按包名启动。每次请求只发起一次启动，失败时仅返回归类后的原因和退出码。
+
+盾牌和通知指向同一个私有透明授权窗。该窗口独立于主界面，按受控会话和申请标识核验状态。系统验证期间原应用可能短暂失焦。模拟器测试使用独立测试 APK，验证无 DEFAULT 类别的应用能启动，并以模拟申请检查盾牌、拒绝与返回原画面。系统生物验证和真实 Root 命令仍需真机验收。
+
 ## 验收与发布
 
 [构建工作流](../.github/workflows/android.yml) 按变更范围在 Android 14 模拟器上用临时签名副本测试启动、页签和空态跳转，截图保存到 `aDrive-ui`。真机另验两种连接方向、扫码与粘贴、断网重连、信任与撤销、三种操控方式和悬浮条。确认待命和暂停时不能读屏，恢复后旧截图坐标失效，息屏或停止后连接关闭。
 
 发布前同步 Android 的 `versionName`、`versionCode`，以及 MCP 的 `package.json`、锁文件和 `src/config.ts` 版本。在 `docs/releases/` 添加对应版本说明。CI 的 `aDrive-distribution` 构件包含以下文件。
 
-- `aDrive-unsigned.apk` 来自 `app/build/outputs/apk/release/app-release-unsigned.apk`，已检查对齐。用发布密钥签名为 `aDrive-0.3.0.apk`，再用 `apksigner verify` 验证。
-- `aDrive-mcp-0.3.0.zip` 包含 `adrive`、`adrive.cmd`、编译结果、生产依赖、文档和许可证。
+- `aDrive-unsigned.apk` 来自 `app/build/outputs/apk/release/app-release-unsigned.apk`，已检查对齐。用发布密钥签名为 `aDrive-0.3.1.apk`，再用 `apksigner verify` 验证。
+- `aDrive-mcp-0.3.1.zip` 包含 `adrive`、`adrive.cmd`、编译结果、生产依赖、文档和许可证。
 - `SHA256SUMS` 发布前按顺序用签名后的 APK 和 MCP 压缩包重新生成。
 
 [发布工作流](../.github/workflows/release.yml) 由临时分支 `release-upload/v<版本号>` 触发。从已验证的 main 提交派生，仅增加一次提交，在 `distribution/` 放入两个发布包和新校验文件。工作流核对主分支、证书指纹、版本和校验值，将标签和 Release 指向源代码提交。发布后核对下载文件并清理临时分支。发布密钥、主机身份和配对凭据均不得提交或打包。

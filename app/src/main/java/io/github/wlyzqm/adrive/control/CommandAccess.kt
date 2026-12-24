@@ -4,6 +4,14 @@ import org.json.JSONObject
 
 /** Created on approval of one control request. Never put this in PairStore or preferences. */
 internal class CommandAccess(backend: String, enabled: Boolean, private val clock: () -> Long = System::nanoTime) {
+    companion object {
+        const val TIMEOUT_MS = 60_000L
+
+        fun remainingMs(requestId: Long, now: Long = System.nanoTime()): Long {
+            val elapsed = now - requestId
+            return if (elapsed < 0) 0 else (TIMEOUT_MS - elapsed / 1_000_000L).coerceAtLeast(0)
+        }
+    }
     val capabilities = when {
         !enabled -> emptyList()
         backend == "root" -> listOf("command", "root_command")
@@ -39,7 +47,7 @@ internal class CommandAccess(backend: String, enabled: Boolean, private val cloc
     @Synchronized
     fun decide(id: Long, allow: Boolean): Boolean {
         if (closed || requestId != id || state != "pending") return false
-        state = if (allow && clock() - requestId in 0L until 60_000_000_000L) "granted" else "denied"
+        state = if (allow && remainingMs(requestId, clock()) > 0) "granted" else "denied"
         return true
     }
 

@@ -14,7 +14,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** Only the visible capsule receives touches. Dragging on either button cancels the click. */
-internal class ControlBar(context: Context, toggle: () -> Unit, stop: () -> Unit) {
+internal class ControlBar(context: Context, toggle: () -> Unit, stop: () -> Unit, review: () -> Unit) {
     private val type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
     private val display = checkNotNull(context.getSystemService(DisplayManager::class.java)!!.getDisplay(Display.DEFAULT_DISPLAY))
     private val window = context.createDisplayContext(display).createWindowContext(type, null)
@@ -41,16 +41,25 @@ internal class ControlBar(context: Context, toggle: () -> Unit, stop: () -> Unit
         clipToOutline = true
     }
     private val pauseButton: ImageView
+    private var reviewing = false
 
     init {
         icon(R.drawable.ic_grip, 22, "拖动悬浮条")
-        pauseButton = icon(R.drawable.ic_pause, 34, "暂停操控", toggle)
+        pauseButton = icon(R.drawable.ic_pause, 34, "暂停操控") {
+            if (reviewing) review() else toggle()
+        }
         icon(R.drawable.ic_stop, 34, "停止并断开", stop)
     }
 
-    fun setPaused(paused: Boolean) {
-        pauseButton.setImageResource(if (paused) R.drawable.ic_play else R.drawable.ic_pause)
-        pauseButton.contentDescription = if (paused) "继续操控" else "暂停操控"
+    fun update(paused: Boolean, pending: Boolean) {
+        reviewing = pending
+        val (image, label) = when {
+            pending -> R.drawable.ic_shield to "查看 Root 授权申请"
+            paused -> R.drawable.ic_play to "继续操控"
+            else -> R.drawable.ic_pause to "暂停操控"
+        }
+        pauseButton.setImageResource(image)
+        pauseButton.contentDescription = label
     }
 
     private fun icon(image: Int, width: Int, label: String, click: (() -> Unit)? = null): ImageView {

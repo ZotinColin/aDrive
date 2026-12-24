@@ -6,6 +6,7 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import io.github.wlyzqm.adrive.control.AccessState
 import io.github.wlyzqm.adrive.control.CommandAccess
 import io.github.wlyzqm.adrive.control.ControlEngine
@@ -51,6 +52,8 @@ class SessionService : Service() {
         const val ROOT_DENY = "root_deny"
         const val ROOT_REVOKE = "root_revoke"
         private const val CHANNEL = "control"
+        private const val REVIEW_CHANNEL = "root_review"
+        private const val REVIEW_NOTICE = 2
         private val current = MutableStateFlow(SessionState())
         internal val state = current.asStateFlow()
     }
@@ -70,9 +73,10 @@ class SessionService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        getSystemService(NotificationManager::class.java)!!.createNotificationChannel(
-            NotificationChannel(CHANNEL, "受控会话", NotificationManager.IMPORTANCE_LOW)
-        )
+        getSystemService(NotificationManager::class.java)!!.createNotificationChannels(listOf(
+            NotificationChannel(CHANNEL, "受控会话", NotificationManager.IMPORTANCE_LOW),
+            NotificationChannel(REVIEW_CHANNEL, "Root 授权申请", NotificationManager.IMPORTANCE_HIGH)
+        ))
         registerReceiver(screenOff, IntentFilter(Intent.ACTION_SCREEN_OFF))
         scope.launch {
             DriveAccessibilityService.connected.collect { enabled ->
@@ -209,7 +213,17 @@ class SessionService : Service() {
                 if (overlay && Settings.canDrawOverlays(this@SessionService)) {
                     bar = ControlBar(this@SessionService,
                         { if (request === offer) toggle() },
-                        { if (request === offer) end("已停止") }).also { it.show() }
+                        { if (request === offer) end("已停止") },
+                        {
+                            val state = current.value
+                            if (request === offer && state.rootState == "pending") {
+                                try {
+                                    startActivity(RootApprovalActivity.review(this@SessionService, state))
+                                } catch (_: SecurityException) {
+                                    Toast.makeText(this@SessionService, "请点按授权通知查看申请", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }).also { it.show() }
                 }
                 val access = CommandAccess(paired.backend, paired.commands)
                 permissions = access
@@ -239,14 +253,20 @@ class SessionService : Service() {
                     return@launch
                 }
                 val id = access.requestId
-                publish(current.value.copy(rootState = "pending", rootCommand = command, rootRequest = id))
+                val pending = current.value.copy(rootState = "pending", rootCommand = command, rootRequest = id)
                 if (current.value.phase == Phase.PAUSED || !unlocked()) {
+                    current.value = pending
                     rootDecision(id, ROOT_DENY)
                     return@launch
                 }
+                // A command can arrive as soon as the worker sends ready.
+                publish(pending.copy(phase = Phase.ACTIVE))
                 rootTimeout = scope.launch {
-                    delay(60_000)
-                    if (permissions === access) rootDecision(id, ROOT_DENY)
+                    delay(CommandAccess.remainingMs(id))
+                    if (permissions === access && access.state == "pending") {
+                        rootDecision(id, ROOT_DENY)
+                        Toast.makeText(this@SessionService, "Root 验证已超时，本次受控不再申请", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
@@ -288,7 +308,6 @@ class SessionService : Service() {
             try {
                 if (state.phase == Phase.ACTIVE) {
                     offer.blockRequests()
-                    bar?.setPaused(true)
                     publish(state.copy(phase = Phase.PAUSED))
                     engine?.close()
                     engine = null
@@ -297,10 +316,9 @@ class SessionService : Service() {
                     check(unlocked()) { "请解锁手机" }
                     val control = newEngine(offer, checkNotNull(permissions))
                     engine = control
-                    withContext(Dispatchers.IO) { offer.resume(control::execute) }
-                    if (request !== offer || !offer.current()) return@launch
-                    bar?.setPaused(false)
+                    // A request can arrive before resume() returns to the main thread.
                     publish(state.copy(phase = Phase.ACTIVE))
+                    withContext(Dispatchers.IO) { offer.resume(control::execute) }
                 }
             } catch (e: Exception) {
                 if (request === offer && offer.current()) end(e.message ?: "连接已断开")
@@ -312,7 +330,9 @@ class SessionService : Service() {
 
     private fun publish(state: SessionState) {
         val immutable = PendingIntent.FLAG_IMMUTABLE
-        val open = PendingIntent.getActivity(this, 0,
+        val pending = state.rootState == "pending"
+        val open = if (pending) PendingIntent.getActivity(this, 0, RootApprovalActivity.review(this, state), immutable)
+        else PendingIntent.getActivity(this, 0,
             Intent(this, MainActivity::class.java).setAction(SHOW_CONNECTION), immutable)
         fun action(name: String) = PendingIntent.getService(this, state.id.hashCode(),
             Intent(this, SessionService::class.java).setAction(name).putExtra("id", state.id), immutable)
@@ -331,7 +351,8 @@ class SessionService : Service() {
             .setContentTitle("aDrive · ${state.phase.label}").setContentText(detail)
             .setContentIntent(open).setOngoing(true).setOnlyAlertOnce(true)
             .apply {
-                if (state.phase == Phase.ACTIVE) addAction(Notification.Action.Builder(null, "暂停", action(PAUSE)).build())
+                if (pending) addAction(Notification.Action.Builder(null, "查看申请", open).build())
+                else if (state.phase == Phase.ACTIVE) addAction(Notification.Action.Builder(null, "暂停", action(PAUSE)).build())
                 if (state.phase == Phase.PAIRED && !state.trusted) {
                     addAction(Notification.Action.Builder(null, "拒绝", action(REJECT)).build())
                 }
@@ -340,7 +361,26 @@ class SessionService : Service() {
             .apply { if (Build.VERSION.SDK_INT >= 31) setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE) }
             .build()
         startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+        val wasPending = current.value.rootState == "pending"
         current.value = state
+        bar?.update(state.phase == Phase.PAUSED, pending)
+        if (pending && !wasPending) {
+            val notice = Notification.Builder(this, REVIEW_CHANNEL)
+                .setSmallIcon(R.drawable.ic_shield)
+                .setContentTitle("高级 Root 命令申请")
+                .setContentText("${state.agent} · 点按核对命令并验证身份")
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setContentIntent(open)
+                .setTimeoutAfter(CommandAccess.remainingMs(state.rootRequest).coerceAtLeast(1))
+                .build()
+            getSystemService(NotificationManager::class.java)!!.notify(REVIEW_NOTICE, notice)
+        } else if (wasPending && !pending) {
+            cancelReview()
+        }
+    }
+
+    private fun cancelReview() {
+        getSystemService(NotificationManager::class.java)!!.cancel(REVIEW_NOTICE)
     }
 
     private fun clearControl() {
@@ -368,6 +408,7 @@ class SessionService : Service() {
         link = null
         savedPair = null
         clearControl()
+        cancelReview()
         old?.close()
         current.value = SessionState(message = message)
         stopForeground(STOP_FOREGROUND_REMOVE)

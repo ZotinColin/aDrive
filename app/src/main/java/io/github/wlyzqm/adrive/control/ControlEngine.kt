@@ -2,6 +2,7 @@ package io.github.wlyzqm.adrive.control
 
 import android.app.KeyguardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -69,6 +70,24 @@ internal class ControlEngine(
         return checkNotNull(DriveAccessibilityService.active) { "无障碍服务已关闭" }
     }
 
+    // Resolve the actual launcher (including activity-alias) on the phone. Never
+    // accept a component from the peer. Package visibility varies by ROM, so
+    // retain package-scoped resolution when there is no unambiguous result.
+    companion object {
+        @Suppress("DEPRECATION")
+        internal fun launcher(manager: PackageManager, pkg: String): Array<String> {
+            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(pkg)
+            // A launcher need not declare CATEGORY_DEFAULT. Do not use MATCH_DEFAULT_ONLY.
+            val info = try {
+                manager.resolveActivity(intent, 0)?.activityInfo
+            } catch (_: SecurityException) {
+                null
+            }
+            return if (info != null && info.packageName == pkg && info.enabled && info.exported &&
+                Commands.validActivity(info.name)) arrayOf(pkg, info.name) else arrayOf(pkg)
+        }
+    }
+
     @Suppress("DEPRECATION")
     private fun readScreen(): Screen {
         check(!closed.get()) { "会话已停止" }
@@ -111,7 +130,8 @@ internal class ControlEngine(
             "launch" -> {
                 val value = args.getString("packageName")
                 require(value.length <= 255 && packagePattern.matches(value)) { "包名无效" }
-                if (privileged == null) access().launch(value) else privileged.run(op, value)
+                if (privileged == null) access().launch(value)
+                else privileged.run(op, *launcher(app.packageManager, value))
             }
         }
         val result = JSONObject().put("actionExecuted", true)

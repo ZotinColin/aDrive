@@ -4,10 +4,10 @@
 
 ## 下载安装
 
-从 [GitHub Releases](https://github.com/wlyzqm/aDrive/releases/latest) 下载配套的两个文件。升级到 0.3.0 时请同时更新两端。
+从 [GitHub Releases](https://github.com/wlyzqm/aDrive/releases/latest) 下载配套的两个文件。升级到 0.3.1 时请同时更新两端。
 
-- **手机** · Android 11 及以上，安装 `aDrive-0.3.0.apk`。
-- **电脑** · 安装 Node.js 22 的最新补丁版或更高版本，解压 `aDrive-mcp-0.3.0.zip`。包含 Bridge、MCP 和运行依赖。
+- **手机** · Android 11 及以上，安装 `aDrive-0.3.1.apk`。
+- **电脑** · 安装 Node.js 22 的最新补丁版或更高版本，解压 `aDrive-mcp-0.3.1.zip`。包含 Bridge、MCP 和运行依赖。
 
 ## 快速连接
 

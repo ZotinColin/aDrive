@@ -90,6 +90,18 @@ jobs:
       - name: Show Android test failures
         if: failure()
         run: grep -h -A12 '<failure ' app/build/test-results/testDebugUnitTest/*.xml || true
+      - name: Build isolated emulator tests
+        if: steps.changes.outputs.ui == 'true'
+        run: ./gradlew --no-daemon :app:assembleDebug :app:assembleDebugAndroidTest
+      - uses: actions/upload-artifact@v6
+        if: steps.changes.outputs.ui == 'true'
+        with:
+          name: emulator-tests
+          path: |
+            app/build/outputs/apk/debug/app-debug.apk
+            app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          retention-days: 1
+          compression-level: 0
       - name: Collect unsigned APK and standalone MCP package
         run: |
           version=$(node -p "require('./mcp/package.json').version")
@@ -126,6 +138,10 @@ jobs:
         with:
           name: aDrive-distribution
           path: dist/
+      - uses: actions/download-artifact@v6
+        with:
+          name: emulator-tests
+          path: tests/
       - uses: android-actions/setup-android@v3
         with:
           packages: 'platform-tools emulator build-tools;35.0.0 system-images;android-34;google_apis;x86_64'
@@ -164,6 +180,13 @@ jobs:
           adb shell wm dismiss-keyguard
           adb install "$RUNNER_TEMP/ui.apk"
           python3 .github/scripts/check-ui.py
+          adb uninstall io.github.wlyzqm.adrive
+          adb install -t tests/debug/app-debug.apk
+          adb install -t tests/androidTest/debug/app-debug-androidTest.apk
+          adb shell appops set io.github.wlyzqm.adrive SYSTEM_ALERT_WINDOW allow
+          adb shell am instrument -w io.github.wlyzqm.adrive.test/androidx.test.runner.AndroidJUnitRunner | tee "$RUNNER_TEMP/instrumentation"
+          grep -F "OK (2 tests)" "$RUNNER_TEMP/instrumentation"
+          adb pull /sdcard/Android/data/io.github.wlyzqm.adrive/files/approval.png ui/5-approval.png
       - uses: actions/upload-artifact@v6
         if: always()
         with:

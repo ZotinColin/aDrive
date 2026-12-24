@@ -41,14 +41,22 @@ internal class CommandRunner(private val root: Boolean) : Closeable {
         }
         process = child
         val deadline = timer.schedule({
-            runCatching { write.closeWithError("执行超时") }
+            val message = if (op == "launch") "启动超时，请先核对前台应用" else "执行超时"
+            runCatching { write.closeWithError(message) }
             child.destroyForcibly()
         }, 10, TimeUnit.SECONDS)
         thread(name = "aDrive-output") {
             try {
                 val output = ParcelFileDescriptor.AutoCloseOutputStream(write)
-                child.inputStream.use { it.copyTo(output) }
-                check(child.waitFor() == 0) { "系统命令失败，请检查授权" }
+                if (op == "launch") {
+                    // Classify before closing the reliable pipe. Never send raw am output to the Agent.
+                    val report = child.inputStream.use { commandOutput(it).first }
+                    Commands.launchFailure(child.waitFor(), report)?.let { error(it) }
+                } else {
+                    child.inputStream.use { it.copyTo(output) }
+                    val code = child.waitFor()
+                    check(code == 0) { "系统操作失败（退出码 $code）" }
+                }
                 output.close()
             } catch (e: Exception) {
                 runCatching { write.closeWithError(e.message ?: "执行失败") }
@@ -136,7 +144,7 @@ internal class PrivilegedControl(context: Context, root: Boolean) : Closeable, S
     }
 
     fun screenshot(): Bitmap = stream("screenshot", emptyArray()).use { input ->
-        val result = BitmapFactory.decodeStream(input) ?: error("无法解码截图，请检查授权")
+        val result = BitmapFactory.decodeStream(input) ?: error("无法解码截图")
         // Finish the stream so that a late failure of screencap is also surfaced.
         val tail = ByteArray(4096)
         while (input.read(tail) != -1) Unit
@@ -146,7 +154,7 @@ internal class PrivilegedControl(context: Context, root: Boolean) : Closeable, S
     fun run(op: String, vararg inputs: String): String {
         val output = stream(op, inputs).bufferedReader().use { it.readText() }
         check(output.lineSequence().none { it.startsWith("Error") || it.startsWith("Exception") }) {
-            "系统拒绝操作，请检查应用或授权"
+            "系统报告操作失败，请核对当前屏幕"
         }
         return output
     }
